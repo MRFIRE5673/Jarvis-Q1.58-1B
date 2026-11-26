@@ -135,7 +135,7 @@ set "SAVED_JARVIS_TRAIN_TOKENS=%JARVIS_TRAIN_TOKENS%"
 set "JARVIS_TRAIN_DATA=data\assistant_sft_tokens.npy"
 set "JARVIS_TRAIN_MASK=data\assistant_sft_tokens_mask.npy"
 set "JARVIS_TRAIN_TOKENS=20000000"
-set "JARVIS_LR=1e-4"
+set "JARVIS_LR=1.5e-4"
 set "JARVIS_MOE_SPARSE=0"
 call :ensure_sft_data
 if errorlevel 1 goto instruction_done

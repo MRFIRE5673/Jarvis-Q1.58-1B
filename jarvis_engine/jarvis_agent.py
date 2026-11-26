@@ -254,14 +254,14 @@ class JarvisAgent:
             return s
         return f"User: {s}\nAssistant: "
 
-    def generate_response(self, prompt: str, max_tokens: int = 128, temp: float = 0.5):
+    def generate_response(self, prompt: str, max_tokens: int = 200, temp: float = 0.4):
         """Streams generation from model using native CUDA engine (100+ tok/s) with fallback."""
-        stop_sequences = ["\nUser:", "User:", "<|endoftext|>"]
+        stop_sequences = ["\nUser:", "User:", "<|endoftext|>", "\n\n\n"]
         formatted_prompt = self.format_prompt(prompt)
 
         if self.device == "cuda" and torch.cuda.is_available():
             try:
-                from jarvis_engine.evaluate_jarvis import get_native_engine
+                from evaluate_jarvis import get_native_engine
                 native_eng = get_native_engine()
                 if native_eng is not None:
                     prompt_ids = self.enc.encode_ordinary(formatted_prompt)
@@ -285,7 +285,7 @@ class JarvisAgent:
                             sys.stdout.write(delta)
                             sys.stdout.flush()
 
-                    native_eng.generate(prompt_ids, max_tokens, temp, 0.9, 50, stream_cb, 1.25)
+                    native_eng.generate(prompt_ids, max_tokens, temp, 0.85, 40, stream_cb, 1.4)
                     tail = decoder.finish()
                     if tail and not stopped[0]:
                         decoded_parts.append(tail)
@@ -312,9 +312,9 @@ class JarvisAgent:
             logits, _ = self.model(context, persist_state=True)
 
         next_logits = logits[:, -1, :].float()
-        next_tok = sample_next_token(next_logits, temperature=temp, top_k=50, top_p=0.9,
-                                     repetition_penalty=1.25, prev_tokens=prompt_ids,
-                                     no_repeat_ngram_size=3)
+        next_tok = sample_next_token(next_logits, temperature=temp, top_k=40, top_p=0.85,
+                                     repetition_penalty=1.4, prev_tokens=prompt_ids,
+                                     no_repeat_ngram_size=4)
 
         token_ids = []
         decoded_parts = []
@@ -337,9 +337,9 @@ class JarvisAgent:
                 logits, _ = self.model(next_tok, persist_state=True)
             next_logits = logits[:, -1, :].float()
             seen = prompt_ids + token_ids
-            next_tok = sample_next_token(next_logits, temperature=temp, top_k=50, top_p=0.9,
-                                         repetition_penalty=1.25, prev_tokens=seen,
-                                         no_repeat_ngram_size=3)
+            next_tok = sample_next_token(next_logits, temperature=temp, top_k=40, top_p=0.85,
+                                         repetition_penalty=1.4, prev_tokens=seen,
+                                         no_repeat_ngram_size=4)
 
         tail = decoder.finish()
         if tail:

@@ -114,12 +114,12 @@ def parse_args():
                         help="Disable instruction framing (User: ... Assistant:) and generate raw text continuation")
     parser.add_argument("--max_new_tokens", type=int, default=128,
                         help="Maximum tokens to generate per response (default: 128)")
-    parser.add_argument("--temperature", type=float, default=0.7,
-                        help="Sampling temperature (0.0 for greedy decoding, default: 0.7)")
-    parser.add_argument("--top_k", type=int, default=50,
-                        help="Top-k filtering threshold (default: 50, <=0 to disable)")
-    parser.add_argument("--top_p", type=float, default=0.9,
-                        help="Nucleus top-p filtering threshold (default: 0.9, 1.0 to disable)")
+    parser.add_argument("--temperature", type=float, default=0.4,
+                        help="Sampling temperature (0.0 for greedy decoding, default: 0.4)")
+    parser.add_argument("--top_k", type=int, default=40,
+                        help="Top-k filtering threshold (default: 40, <=0 to disable)")
+    parser.add_argument("--top_p", type=float, default=0.85,
+                        help="Nucleus top-p filtering threshold (default: 0.85, 1.0 to disable)")
     parser.add_argument("--ckpt", type=str, default=None,
                         help="Path to model checkpoint (optional)")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu", "mps"],
@@ -397,10 +397,10 @@ def generate_streaming(
     enc,
     prompt_text: str,
     max_new_tokens: int = 128,
-    temperature: float = 0.7,
-    top_k: int = 50,
-    top_p: float = 0.9,
-    repetition_penalty: float = 1.15,
+    temperature: float = 0.4,
+    top_k: int = 40,
+    top_p: float = 0.85,
+    repetition_penalty: float = 1.4,
     device: str = "auto",
     ckpt_path: str = None
 ):
@@ -420,24 +420,39 @@ def generate_streaming(
 
             decoder = StreamingDecoder(enc)
             decoded_parts = []
+            stopped = [False]
 
             def stream_cb(tok_id):
+                if stopped[0]:
+                    return
                 chunk = decoder.push(tok_id)
-                decoded_parts.append(chunk)
                 if chunk:
+                    decoded_parts.append(chunk)
+                    accum = "".join(decoded_parts)
+                    if "\nUser:" in accum or "<|endoftext|>" in accum or "\n\n\n" in accum:
+                        stopped[0] = True
+                        return
                     sys.stdout.write(chunk)
                     sys.stdout.flush()
 
             sync_device(device)
             t_start = time.perf_counter()
-            tokens = native_eng.generate(prompt_ids, max_new_tokens, temperature, top_p, top_k, stream_cb)
+            tokens = native_eng.generate(prompt_ids, max_new_tokens, temperature, top_p, top_k, stream_cb, 1.4)
             sync_device(device)
             t_end = time.perf_counter()
 
             tail = decoder.finish()
-            decoded_parts.append(tail)
-            sys.stdout.write(tail + "\n")
+            if tail and not stopped[0]:
+                decoded_parts.append(tail)
+                sys.stdout.write(tail)
+            sys.stdout.write("\n")
             sys.stdout.flush()
+
+            # Trim at any stop boundary
+            result = "".join(decoded_parts)
+            for stop_s in ("\nUser:", "<|endoftext|>", "\n\n\n"):
+                if stop_s in result:
+                    result = result.split(stop_s, 1)[0]
 
             duration = t_end - t_start
             n_tokens = len(tokens)
@@ -449,7 +464,7 @@ def generate_streaming(
             print(f"Generation Time:   {duration:.3f} s")
             print(f"Throughput:        {tok_s:.1f} tok/s  [Native C++/CUDA Engine]")
 
-            return "".join(decoded_parts), {
+            return result.strip(), {
                 "tokens_generated": n_tokens,
                 "generation_time_s": duration,
                 "tokens_per_sec": tok_s,
