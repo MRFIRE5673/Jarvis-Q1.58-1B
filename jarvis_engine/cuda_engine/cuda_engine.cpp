@@ -196,7 +196,7 @@ void alloc_workspace(JarvisWorkspace& ws, const JarvisConfig& cfg) {
     const int T   = cfg.seq_len;
     const int NT  = B * T;
     const int NTK = NT * K;
-    const size_t route_rows = sparse_moe_requested_alloc() ? (size_t)NTK : (size_t)E * NT;
+    const size_t route_rows = sparse_moe_requested_alloc() ? ((size_t)NTK + (size_t)E * 16) : (size_t)E * NT;
 
     printf("[alloc_workspace] Allocating training workspace...\n");
 
@@ -275,6 +275,14 @@ void alloc_workspace(JarvisWorkspace& ws, const JarvisConfig& cfg) {
     printf("  [alloc] FP8 weight cache [L,per-layer]         %zu MB\n",
            ((size_t)3*C*C + C*C + E*hi*C + E*C*hi) * L / 1048576);
 
+    const size_t act_exp_rows = sparse_moe_requested_alloc() ? route_rows : (size_t)NT;
+    CUDA_CHECK(cudaMalloc(&ws.act_norm1_q8_T, (size_t)NT * C));
+    CUDA_CHECK(cudaMalloc(&ws.act_attn_q8_T,  (size_t)NT * C));
+    CUDA_CHECK(cudaMalloc(&ws.act_exp_q8_T,   act_exp_rows * C));
+    CUDA_CHECK(cudaMalloc(&ws.act_h1_q8_T,    route_rows * hi));
+    CUDA_CHECK(cudaMalloc(&ws.act_inv,        (size_t)(2 + 2 * E) * 4 * sizeof(float)));
+    CUDA_CHECK(cudaMemset(ws.act_inv, 0,      (size_t)(2 + 2 * E) * 4 * sizeof(float)));
+
     // Grad buffers
     dev_alloc_bf16(&ws.d_x,          (size_t)NT * C,     "d_x");
     dev_alloc_bf16(&ws.d_norm1,      (size_t)NT * C,     "d_norm1");
@@ -284,6 +292,7 @@ void alloc_workspace(JarvisWorkspace& ws, const JarvisConfig& cfg) {
     dev_alloc_bf16(&ws.d_moe,        (size_t)NT * C,     "d_moe");
     dev_alloc_bf16(&ws.d_dispatch,   route_rows * C,     "d_dispatch route workspace");
     dev_alloc_bf16(&ws.d_h1,         route_rows * hi,    "d_h1 route workspace");
+    ws.d_h1_elems = route_rows * hi;
     dev_alloc_fp32(&ws.dg,           (size_t)NT * 2,      "dg");
     dev_alloc_bf16(&ws.d_rlogits,    (size_t)NT * E,      "d_rlogits");
     dev_alloc_fp32(&ws.d_final_norm_f, (size_t)C,         "d_final_norm_f");
@@ -371,6 +380,8 @@ void free_workspace(JarvisWorkspace& ws, const JarvisConfig& cfg) {
     // FP8 weight caches
     fl_u8(ws.qkv_q8); fl_u8(ws.out_q8); fl_u8(ws.w1_q8); fl_u8(ws.w2_q8);
     fl_fp32(ws.qkv_inv); fl_fp32(ws.out_inv); fl_fp32(ws.w1_inv); fl_fp32(ws.w2_inv);
+    FD(ws.act_norm1_q8_T); FD(ws.act_attn_q8_T); FD(ws.act_exp_q8_T); FD(ws.act_h1_q8_T);
+    FD(ws.act_inv);
     FD(ws.d_x);       FD(ws.d_norm1);
     FD(ws.d_qkv);     FD(ws.d_attn_out); FD(ws.d_norm2);
     FD(ws.d_moe);     FD(ws.d_dispatch); FD(ws.d_h1);

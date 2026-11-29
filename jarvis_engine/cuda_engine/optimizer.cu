@@ -20,7 +20,8 @@
 // bc1, bc2, clip_coef are device pointers to single float scalars.
 // This makes the kernel graph-capturable (no CPU readback needed).
 // ---------------------------------------------------------------------------
-__global__ void adamw_vec4_kernel(
+template <bool ComputeAbsMean>
+__global__ void adamw_vec8_kernel(
     float*         __restrict__ p_fp32,
     __nv_bfloat16* __restrict__ p_bf16,
     float*         __restrict__ m,
@@ -32,56 +33,104 @@ __global__ void adamw_vec4_kernel(
     const float* __restrict__ d_bc2,
     const float* __restrict__ d_clip_coef,
     const float* __restrict__ d_lr,
-    int N4
+    int N,
+    float*       __restrict__ abs_mean_out
 ) {
-    // Load scalars once per block via uniform read (compiler hoists to smem)
-    float bc1      = *d_bc1;
-    float bc2      = *d_bc2;
+    __shared__ float sh[8];
+    float bc1       = *d_bc1;
+    float bc2       = *d_bc2;
     float clip_coef = *d_clip_coef;
-    float lr       = *d_lr;
+    float lr        = *d_lr;
 
-    // A non-finite clip coefficient is the device-side abort signal produced
-    // by prepare_optimizer_step_kernel. Skip all parameter and Adam-state writes.
     if (!isfinite(clip_coef)) return;
 
-    int i4 = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i4 >= N4) return;
-    int base = i4 * 4;
+    const float eps_sq = eps * eps;
+    const float one_m_b1 = 1.0f - beta1;
+    const float one_m_b2 = 1.0f - beta2;
+    float local_abs = 0.0f;
 
-    float4 mp = *reinterpret_cast<const float4*>(m      + base);
-    float4 vp = *reinterpret_cast<const float4*>(v      + base);
-    float4 pp = *reinterpret_cast<const float4*>(p_fp32 + base);
+    int i8 = blockIdx.x * blockDim.x + threadIdx.x;
+    int base = i8 * 8;
+    if (base + 7 < N) {
+        float4 mp0 = *reinterpret_cast<const float4*>(m      + base);
+        float4 mp1 = *reinterpret_cast<const float4*>(m      + base + 4);
+        float4 vp0 = *reinterpret_cast<const float4*>(v      + base);
+        float4 vp1 = *reinterpret_cast<const float4*>(v      + base + 4);
+        float4 pp0 = *reinterpret_cast<const float4*>(p_fp32 + base);
+        float4 pp1 = *reinterpret_cast<const float4*>(p_fp32 + base + 4);
+        uint4  gu  = *reinterpret_cast<const uint4*>(grad    + base);
 
-    __nv_bfloat162 g01 = *reinterpret_cast<const __nv_bfloat162*>(grad + base);
-    __nv_bfloat162 g23 = *reinterpret_cast<const __nv_bfloat162*>(grad + base + 2);
-    float2 gf01 = __bfloat1622float2(g01);
-    float2 gf23 = __bfloat1622float2(g23);
-    float g[4] = {
-        gf01.x * clip_coef, gf01.y * clip_coef,
-        gf23.x * clip_coef, gf23.y * clip_coef
-    };
+        const __nv_bfloat162* gb = reinterpret_cast<const __nv_bfloat162*>(&gu);
+        float2 gf[4] = {
+            __bfloat1622float2(gb[0]), __bfloat1622float2(gb[1]),
+            __bfloat1622float2(gb[2]), __bfloat1622float2(gb[3])
+        };
+        float* mf0 = reinterpret_cast<float*>(&mp0);
+        float* mf1 = reinterpret_cast<float*>(&mp1);
+        float* vf0 = reinterpret_cast<float*>(&vp0);
+        float* vf1 = reinterpret_cast<float*>(&vp1);
+        float* pf0 = reinterpret_cast<float*>(&pp0);
+        float* pf1 = reinterpret_cast<float*>(&pp1);
 
-    float* mf = reinterpret_cast<float*>(&mp);
-    float* vf = reinterpret_cast<float*>(&vp);
-    float* pf = reinterpret_cast<float*>(&pp);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float g = ((j & 1) ? gf[j >> 1].y : gf[j >> 1].x) * clip_coef;
+            mf0[j] = beta1 * mf0[j] + one_m_b1 * g;
+            vf0[j] = beta2 * vf0[j] + one_m_b2 * g * g;
+            pf0[j] -= lr * ((mf0[j] * bc1) * rsqrtf(vf0[j] * bc2 + eps_sq) + wd * pf0[j]);
+            if constexpr (ComputeAbsMean) local_abs += fabsf(pf0[j]);
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float g = ((j & 1) ? gf[2 + (j >> 1)].y : gf[2 + (j >> 1)].x) * clip_coef;
+            mf1[j] = beta1 * mf1[j] + one_m_b1 * g;
+            vf1[j] = beta2 * vf1[j] + one_m_b2 * g * g;
+            pf1[j] -= lr * ((mf1[j] * bc1) * rsqrtf(vf1[j] * bc2 + eps_sq) + wd * pf1[j]);
+            if constexpr (ComputeAbsMean) local_abs += fabsf(pf1[j]);
+        }
 
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        mf[j] = beta1 * mf[j] + (1.0f - beta1) * g[j];
-        vf[j] = beta2 * vf[j] + (1.0f - beta2) * g[j] * g[j];
-        float m_hat = mf[j] * bc1;
-        float v_hat = vf[j] * bc2;
-        pf[j] -= lr * (m_hat * rsqrtf(v_hat + eps * eps) + wd * pf[j]);
+        *reinterpret_cast<float4*>(m      + base)     = mp0;
+        *reinterpret_cast<float4*>(m      + base + 4) = mp1;
+        *reinterpret_cast<float4*>(v      + base)     = vp0;
+        *reinterpret_cast<float4*>(v      + base + 4) = vp1;
+        *reinterpret_cast<float4*>(p_fp32 + base)     = pp0;
+        *reinterpret_cast<float4*>(p_fp32 + base + 4) = pp1;
+
+        uint4 pu;
+        __nv_bfloat162* pb = reinterpret_cast<__nv_bfloat162*>(&pu);
+        pb[0] = __float22bfloat162_rn(make_float2(pf0[0], pf0[1]));
+        pb[1] = __float22bfloat162_rn(make_float2(pf0[2], pf0[3]));
+        pb[2] = __float22bfloat162_rn(make_float2(pf1[0], pf1[1]));
+        pb[3] = __float22bfloat162_rn(make_float2(pf1[2], pf1[3]));
+        *reinterpret_cast<uint4*>(p_bf16 + base) = pu;
+    } else if (base < N) {
+        for (int idx = base; idx < N; ++idx) {
+            float g = __bfloat162float(grad[idx]) * clip_coef;
+            float mj = beta1 * m[idx] + one_m_b1 * g;
+            float vj = beta2 * v[idx] + one_m_b2 * g * g;
+            float pj = p_fp32[idx];
+            pj -= lr * ((mj * bc1) * rsqrtf(vj * bc2 + eps_sq) + wd * pj);
+            m[idx] = mj;
+            v[idx] = vj;
+            p_fp32[idx] = pj;
+            p_bf16[idx] = __float2bfloat16(pj);
+            if constexpr (ComputeAbsMean) local_abs += fabsf(pj);
+        }
     }
 
-    *reinterpret_cast<float4*>(m      + base) = mp;
-    *reinterpret_cast<float4*>(v      + base) = vp;
-    *reinterpret_cast<float4*>(p_fp32 + base) = pp;
-
-    *reinterpret_cast<__nv_bfloat162*>(p_bf16 + base)     =
-        __float22bfloat162_rn(make_float2(pf[0], pf[1]));
-    *reinterpret_cast<__nv_bfloat162*>(p_bf16 + base + 2) =
-        __float22bfloat162_rn(make_float2(pf[2], pf[3]));
+    if constexpr (ComputeAbsMean) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) local_abs += __shfl_down_sync(0xffffffff, local_abs, off);
+        const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+        if (lane == 0) sh[warp] = local_abs;
+        __syncthreads();
+        if (warp == 0) {
+            float bsum = (lane < (int)(blockDim.x >> 5)) ? sh[lane] : 0.0f;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) bsum += __shfl_down_sync(0xffffffff, bsum, off);
+            if (lane == 0 && bsum != 0.0f) atomicAdd(abs_mean_out, bsum / (float)N);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -157,15 +206,22 @@ void launch_adamw_fused(
     float eps, float wd,
     const float* d_bc1, const float* d_bc2,
     const float* d_clip_coef, const float* d_lr,
-    int N, cudaStream_t s
+    int N, cudaStream_t s, float* abs_mean_out
 ) {
-    int N4    = N / 4;
+    int N8    = (N + 7) / 8;
     int BLOCK = 256;
-    int GRID  = (N4 + BLOCK - 1) / BLOCK;
-    adamw_vec4_kernel<<<GRID, BLOCK, 0, s>>>(
-        p_fp32, p_bf16, m, v, grad,
-        beta1, beta2, eps, wd,
-        d_bc1, d_bc2, d_clip_coef, d_lr, N4);
+    int GRID  = (N8 + BLOCK - 1) / BLOCK;
+    if (abs_mean_out) {
+        adamw_vec8_kernel<true><<<GRID, BLOCK, 0, s>>>(
+            p_fp32, p_bf16, m, v, grad,
+            beta1, beta2, eps, wd,
+            d_bc1, d_bc2, d_clip_coef, d_lr, N, abs_mean_out);
+    } else {
+        adamw_vec8_kernel<false><<<GRID, BLOCK, 0, s>>>(
+            p_fp32, p_bf16, m, v, grad,
+            beta1, beta2, eps, wd,
+            d_bc1, d_bc2, d_clip_coef, d_lr, N, nullptr);
+    }
     CUDA_CHECK_LAST();
 }
 

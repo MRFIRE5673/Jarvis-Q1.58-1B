@@ -16,6 +16,8 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 __device__ __forceinline__ float d_bf2f(__nv_bfloat16 v) { return __bfloat162float(v); }
 __device__ __forceinline__ __nv_bfloat16 d_f2bf(float v) { return __float2bfloat16(v); }
@@ -217,6 +219,15 @@ __global__ void gelu_k(__nv_bfloat16* x, int N) {
         float inner = 0.79788456f * (v + 0.044715f * v3);
         float g = 0.5f * v * (1.0f + tanhf(inner));
         x[i] = d_f2bf(g);
+    }
+}
+
+__global__ void relu2_k(__nv_bfloat16* x, int N) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) {
+        float v = d_bf2f(x[i]);
+        float p = fmaxf(0.0f, v);
+        x[i] = d_f2bf(p * p);
     }
 }
 
@@ -468,6 +479,8 @@ int decode_step_native(int input_tok, int pos, float temperature, float top_p, i
     const int hi = E.cfg.expert_hidden;
     const int Vp = E.cfg.vocab_padded;
     const int V = E.cfg.vocab_size;
+    const char* act_env = std::getenv("JARVIS_ACTIVATION");
+    const bool use_relu2 = act_env && (std::strcmp(act_env, "relu2") == 0 || std::strcmp(act_env, "squared_relu") == 0);
 
     float one_f = 1.0f, zero_f = 0.0f;
 
@@ -485,7 +498,7 @@ int decode_step_native(int input_tok, int pos, float temperature, float top_p, i
                      &one_f, E.params.qkv_w[l], CUDA_R_16BF, C,
                      dws.norm1_out, CUDA_R_16BF, C,
                      &zero_f, dws.qkv_out, CUDA_R_16BF, 3 * C,
-                     CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                     CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
 
         // Split QKV + RoPE + ELU+1
         const int T = E.cfg.seq_len ? E.cfg.seq_len : 512;
@@ -506,7 +519,7 @@ int decode_step_native(int input_tok, int pos, float temperature, float top_p, i
                      &one_f, E.params.out_w[l], CUDA_R_16BF, C,
                      dws.attn_out, CUDA_R_16BF, C,
                      &zero_f, dws.x2, CUDA_R_16BF, C,
-                     CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                     CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
 
         // Residual 1
         vec_add_k<<<1024 / 256, 256, 0, s>>>(dws.x, dws.x2, C);
@@ -520,26 +533,30 @@ int decode_step_native(int input_tok, int pos, float temperature, float top_p, i
                      &one_f, E.params.router_w[l], CUDA_R_16BF, C,
                      dws.norm2_out, CUDA_R_16BF, C,
                      &zero_f, dws.r_logits, CUDA_R_16BF, 4,
-                     CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                     CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
 
         // Top-2 Gating
         router_top2_k<<<1, 32, 0, s>>>(dws.r_logits, dws.exp_gates);
 
-        // Experts 0..3: W1 -> GELU -> W2 (executed entirely on GPU stream, zero host sync)
+        // Experts 0..3: W1 -> Act -> W2 (executed entirely on GPU stream, zero host sync)
         for (int e = 0; e < 4; ++e) {
             cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N,
                          hi, 1, C,
                          &one_f, E.params.expert_w1[l] + (size_t)e * hi * C, CUDA_R_16BF, C,
                          dws.norm2_out, CUDA_R_16BF, C,
                          &zero_f, dws.h1, CUDA_R_16BF, hi,
-                         CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-            gelu_k<<<hi / 256, 256, 0, s>>>(dws.h1, hi);
+                         CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
+            if (use_relu2) {
+                relu2_k<<<hi / 256, 256, 0, s>>>(dws.h1, hi);
+            } else {
+                gelu_k<<<hi / 256, 256, 0, s>>>(dws.h1, hi);
+            }
             cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N,
                          C, 1, hi,
                          &one_f, E.params.expert_w2[l] + (size_t)e * C * hi, CUDA_R_16BF, hi,
                          dws.h1, CUDA_R_16BF, hi,
                          &zero_f, dws.exp_out + (size_t)e * C, CUDA_R_16BF, C,
-                         CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                         CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
         }
 
         // MoE Combine on GPU
@@ -560,7 +577,7 @@ int decode_step_native(int input_tok, int pos, float temperature, float top_p, i
                  &one_f, E.params.tok_emb, CUDA_R_16BF, C,
                  dws.final_norm, CUDA_R_16BF, C,
                  &zero_f, dws.logits, CUDA_R_32F, Vp,
-                 CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                 CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
 
     // 5. Copy logits to host and perform temperature + top_k + top_p stochastic sampling
     cudaMemcpyAsync(dws.host_logits.data(), dws.logits, V * sizeof(float), cudaMemcpyDeviceToHost, s);

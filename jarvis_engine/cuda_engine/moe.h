@@ -40,6 +40,9 @@ void launch_update_expert_biases(
 );
 
 void launch_expert_offsets(const int* counts, int* offsets, int E, cudaStream_t s);
+void launch_zero_expert_tails(
+    __nv_bfloat16* buf, const int* counts, const int* offsets, int E, int dim, cudaStream_t s
+);
 
 // Dispatch gather: x[NT,C] + topk_idx[NT,K] → dispatch_x[NTK,C]
 void launch_dispatch_gather(

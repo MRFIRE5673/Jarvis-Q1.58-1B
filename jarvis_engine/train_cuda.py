@@ -8,7 +8,37 @@ import os, sys, time, struct, json, hashlib, warnings, subprocess, numpy as np
 _GPU_THROTTLE, _GPU_SHUTDOWN = 75.0, 80.0
 _CPU_THROTTLE, _CPU_SHUTDOWN = 80.0, 85.0
 
+_NVML_STATE = {"init": False, "fn": None, "dev": None, "step": 0}
+
+def _init_nvml():
+    if _NVML_STATE["init"]:
+        return
+    _NVML_STATE["init"] = True
+    try:
+        import ctypes
+        lib = ctypes.WinDLL("nvml.dll") if sys.platform == "win32" else ctypes.CDLL("libnvidia-ml.so.1")
+        if lib.nvmlInit_v2() != 0:
+            return
+        dev = ctypes.c_void_p()
+        if lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(dev)) != 0:
+            return
+        _NVML_STATE["lib"] = lib
+        _NVML_STATE["dev"] = dev
+        _NVML_STATE["temp_buf"] = ctypes.c_uint()
+        _NVML_STATE["fn"] = lib.nvmlDeviceGetTemperature
+    except Exception:
+        pass
+
 def _gpu_temp():
+    _init_nvml()
+    if _NVML_STATE["fn"] is not None:
+        buf = _NVML_STATE["temp_buf"]
+        if _NVML_STATE["fn"](_NVML_STATE["dev"], 0, ctypes.byref(buf)) == 0:
+            return float(buf.value)
+    # Fallback to nvidia-smi only every 50 steps so subprocess overhead stays negligible.
+    _NVML_STATE["step"] += 1
+    if _NVML_STATE["step"] % 50 != 1:
+        return None
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"],
@@ -46,10 +76,7 @@ def thermal_check():
             time.sleep(20)
 
 _THERMAL_GUARD = os.environ.get("JARVIS_THERMAL_GUARD", "1").lower() in ("1", "y", "yes", "true")
-if os.environ.get("JARVIS_TRAIN_MASK", "").strip():
-    os.environ.setdefault("JARVIS_MOE_SPARSE", "0")
-else:
-    os.environ.setdefault("JARVIS_MOE_SPARSE", "1")
+os.environ.setdefault("JARVIS_MOE_SPARSE", "1")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from jarvis_engine.cuda_engine import eng, _ENGINE_AVAILABLE
 if not _ENGINE_AVAILABLE or eng is None:

@@ -22,6 +22,7 @@
 
 #include "cublaslt_engine.h"
 #include <cublas_v2.h>
+#include <algorithm>
 #include <stdexcept>
 #include <cstdio>
 #include <vector>
@@ -46,7 +47,29 @@
 #include <cuda_fp8.h>
 #include <cublasLt.h>
 
-__global__ void amax_bf16_kernel(const bf16* __restrict__ x, int n4, float* __restrict__ amax) {
+static constexpr int kMaxAmaxBlocks = 256;
+
+__device__ __forceinline__ float block_reduce_bmax(const float* __restrict__ bmax, int nblks) {
+    __shared__ float sh[8];
+    float m = 0.f;
+    for (int i = threadIdx.x; i < nblks; i += blockDim.x) m = fmaxf(m, bmax[i]);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) sh[warp] = m;
+    __syncthreads();
+    if (warp == 0) {
+        float bm = (lane < (int)(blockDim.x >> 5)) ? sh[lane] : 0.f;
+        #pragma unroll
+        for (int o = 4; o > 0; o >>= 1) bm = fmaxf(bm, __shfl_xor_sync(0xffffffff, bm, o));
+        if (lane == 0) sh[0] = bm;
+    }
+    __syncthreads();
+    return fmaxf(sh[0], 1e-12f);
+}
+
+__global__ void amax_bf16_part_vec4_kernel(const bf16* __restrict__ x, int n4, float* __restrict__ bmax) {
+    __shared__ float sh[8];
     float m = 0.f;
     const uint2* x4 = reinterpret_cast<const uint2*>(x);
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) {
@@ -57,14 +80,49 @@ __global__ void amax_bf16_kernel(const bf16* __restrict__ x, int n4, float* __re
     }
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
-    if ((threadIdx.x & 31) == 0) atomicMax(reinterpret_cast<int*>(amax), __float_as_int(m));
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) sh[warp] = m;
+    __syncthreads();
+    if (warp == 0) {
+        float bm = (lane < (int)(blockDim.x >> 5)) ? sh[lane] : 0.f;
+        #pragma unroll
+        for (int o = 4; o > 0; o >>= 1) bm = fmaxf(bm, __shfl_xor_sync(0xffffffff, bm, o));
+        if (lane == 0) bmax[blockIdx.x] = bm;
+    }
+}
+
+__global__ void amax_bf16_part_vec8_kernel(const bf16* __restrict__ x, int n8, float* __restrict__ bmax) {
+    __shared__ float sh[8];
+    float m = 0.f;
+    const uint4* x8 = reinterpret_cast<const uint4*>(x);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n8; i += gridDim.x * blockDim.x) {
+        uint4 u = x8[i];
+        float2 a = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.x));
+        float2 b = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.y));
+        float2 c = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.z));
+        float2 d = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.w));
+        float m0 = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y)));
+        float m1 = fmaxf(fmaxf(fabsf(c.x), fabsf(c.y)), fmaxf(fabsf(d.x), fabsf(d.y)));
+        m = fmaxf(m, fmaxf(m0, m1));
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) sh[warp] = m;
+    __syncthreads();
+    if (warp == 0) {
+        float bm = (lane < (int)(blockDim.x >> 5)) ? sh[lane] : 0.f;
+        #pragma unroll
+        for (int o = 4; o > 0; o >>= 1) bm = fmaxf(bm, __shfl_xor_sync(0xffffffff, bm, o));
+        if (lane == 0) bmax[blockIdx.x] = bm;
+    }
 }
 
 // e5: 0 = E4M3 (max 448), 1 = E5M2 (max 57344, for gradients)
 __global__ void cast_fp8_kernel(const bf16* __restrict__ x, uint8_t* __restrict__ y, int n4,
-                                const float* __restrict__ amax, float* __restrict__ inv, int e5) {
+                                const float* __restrict__ bmax, int nblks, float* __restrict__ inv, int e5) {
     const float fmax_ = e5 ? 57344.0f : 448.0f;
-    float am    = fmaxf(*amax, 1e-12f);
+    float am    = block_reduce_bmax(bmax, nblks);
     float scale = fmax_ / am;
     if (blockIdx.x == 0 && threadIdx.x == 0) *inv = am / fmax_;
     const __nv_fp8_interpretation_t fmt = e5 ? __NV_E5M2 : __NV_E4M3;
@@ -80,12 +138,53 @@ __global__ void cast_fp8_kernel(const bf16* __restrict__ x, uint8_t* __restrict_
     }
 }
 
+__global__ void cast_fp8_vec8_kernel(const bf16* __restrict__ x, uint8_t* __restrict__ y, int n8,
+                                     const float* __restrict__ bmax, int nblks, float* __restrict__ inv, int e5) {
+    const float fmax_ = e5 ? 57344.0f : 448.0f;
+    float am    = block_reduce_bmax(bmax, nblks);
+    float scale = fmax_ / am;
+    if (blockIdx.x == 0 && threadIdx.x == 0) *inv = am / fmax_;
+    const __nv_fp8_interpretation_t fmt = e5 ? __NV_E5M2 : __NV_E4M3;
+    const uint4* x8 = reinterpret_cast<const uint4*>(x);
+    uint2* y8 = reinterpret_cast<uint2*>(y);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n8; i += gridDim.x * blockDim.x) {
+        uint4 u = x8[i];
+        float2 a = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.x));
+        float2 b = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.y));
+        float2 c = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.z));
+        float2 d = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.w));
+        uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(a.x * scale, a.y * scale), __NV_SATFINITE, fmt)
+                    | ((uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(b.x * scale, b.y * scale), __NV_SATFINITE, fmt) << 16);
+        uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(c.x * scale, c.y * scale), __NV_SATFINITE, fmt)
+                    | ((uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(d.x * scale, d.y * scale), __NV_SATFINITE, fmt) << 16);
+        y8[i] = make_uint2(lo, hi);
+    }
+}
+
 // in [R][Cc] bf16 -> out [Cc][R] fp8 (scaled by amax), 32x32 tiles
 __global__ void cast_fp8_T_kernel(const bf16* __restrict__ x, uint8_t* __restrict__ y, int R, int Cc,
-                                  const float* __restrict__ amax, float* __restrict__ inv, int e5) {
+                                  const float* __restrict__ bmax, int nblks, float* __restrict__ inv, int e5) {
     __shared__ uint8_t t[32][33];
     const float fmax_ = e5 ? 57344.0f : 448.0f;
-    float am    = fmaxf(*amax, 1e-12f);
+    float am = 0.f;
+    {
+        __shared__ float sh_m;
+        float m = 0.f;
+        int tid_lin = threadIdx.y * blockDim.x + threadIdx.x;
+        for (int i = tid_lin; i < nblks; i += 256) m = fmaxf(m, bmax[i]);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+        __shared__ float wmax[8];
+        if ((tid_lin & 31) == 0) wmax[tid_lin >> 5] = m;
+        __syncthreads();
+        if (tid_lin == 0) {
+            float bm = 0.f;
+            for (int w = 0; w < 8; ++w) bm = fmaxf(bm, wmax[w]);
+            sh_m = fmaxf(bm, 1e-12f);
+        }
+        __syncthreads();
+        am = sh_m;
+    }
     float scale = fmax_ / am;
     if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0 && threadIdx.y == 0) *inv = am / fmax_;
     const __nv_fp8_interpretation_t fmt = e5 ? __NV_E5M2 : __NV_E4M3;
@@ -103,24 +202,274 @@ __global__ void cast_fp8_T_kernel(const bf16* __restrict__ x, uint8_t* __restric
     }
 }
 
+__device__ __forceinline__ uint2 cvt_u4_bf16_to_fp8x8(uint4 u, float scale, __nv_fp8_interpretation_t fmt) {
+    float2 a = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.x));
+    float2 b = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.y));
+    float2 c = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.z));
+    float2 d = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.w));
+    uint2 pk;
+    pk.x = __nv_cvt_float2_to_fp8x2(make_float2(a.x * scale, a.y * scale), __NV_SATFINITE, fmt)
+         | ((uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(b.x * scale, b.y * scale), __NV_SATFINITE, fmt) << 16);
+    pk.y = __nv_cvt_float2_to_fp8x2(make_float2(c.x * scale, c.y * scale), __NV_SATFINITE, fmt)
+         | ((uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(d.x * scale, d.y * scale), __NV_SATFINITE, fmt) << 16);
+    return pk;
+}
+
+// Vectorized 64x64 FP8 transpose when R%8==0 and Cc%8==0 (uint4 bf16 load -> uint2 fp8 store).
+__global__ void cast_fp8_T_vec8_64_kernel(const bf16* __restrict__ x, uint8_t* __restrict__ y_row,
+                                          uint8_t* __restrict__ y_col, int R, int Cc,
+                                          const float* __restrict__ bmax, int nblks,
+                                          float* __restrict__ inv, int e5) {
+    __shared__ __align__(8) uint8_t t[64][72];
+    const float fmax_ = e5 ? 57344.0f : 448.0f;
+    const float am    = block_reduce_bmax(bmax, nblks);
+    const float scale = fmax_ / am;
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) *inv = am / fmax_;
+    const __nv_fp8_interpretation_t fmt = e5 ? __NV_E5M2 : __NV_E4M3;
+
+    const int tid = threadIdx.x, tile_c = blockIdx.x * 64, tile_r = blockIdx.y * 64;
+    const int r_in0 = tid >> 3, c_in = (tid & 7) << 3;
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int r = tile_r + r_in0 + p * 32;
+        if (r < R && tile_c + c_in < Cc) {
+            uint2 pk = cvt_u4_bf16_to_fp8x8(
+                *reinterpret_cast<const uint4*>(x + (size_t)r * Cc + tile_c + c_in), scale, fmt);
+            *reinterpret_cast<uint2*>(&t[r_in0 + p * 32][c_in]) = pk;
+            if (y_row) *reinterpret_cast<uint2*>(y_row + (size_t)r * Cc + tile_c + c_in) = pk;
+        }
+    }
+    __syncthreads();
+    const int c_out0 = tid >> 3, r_out = (tid & 7) << 3;
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int co = c_out0 + p * 32, c = tile_c + co;
+        if (c < Cc && tile_r + r_out < R) {
+            uint2 pk;
+            pk.x = (uint32_t)t[r_out + 0][co] | ((uint32_t)t[r_out + 1][co] << 8)
+                 | ((uint32_t)t[r_out + 2][co] << 16) | ((uint32_t)t[r_out + 3][co] << 24);
+            pk.y = (uint32_t)t[r_out + 4][co] | ((uint32_t)t[r_out + 5][co] << 8)
+                 | ((uint32_t)t[r_out + 6][co] << 16) | ((uint32_t)t[r_out + 7][co] << 24);
+            *reinterpret_cast<uint2*>(y_col + (size_t)c * R + tile_r + r_out) = pk;
+        }
+    }
+}
+
+// Vectorized 32x32 FP8 transpose when R%4==0 and Cc%4==0 (uint2 coalesced load -> uint32_t coalesced store).
+// If y_row != nullptr, also stores non-transposed [R][Cc] FP8 in the same pass.
+__global__ void cast_fp8_T_vec4_kernel(const bf16* __restrict__ x, uint8_t* __restrict__ y_row,
+                                       uint8_t* __restrict__ y_col, int R, int Cc,
+                                       const float* __restrict__ bmax, int nblks,
+                                       float* __restrict__ inv, int e5) {
+    __shared__ uint8_t t[32][36];
+    const float fmax_ = e5 ? 57344.0f : 448.0f;
+    const float am    = block_reduce_bmax(bmax, nblks);
+    const float scale = fmax_ / am;
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) *inv = am / fmax_;
+    const __nv_fp8_interpretation_t fmt = e5 ? __NV_E5M2 : __NV_E4M3;
+
+    const int tid = threadIdx.x;
+    const int tile_c = blockIdx.x * 32;
+    const int tile_r = blockIdx.y * 32;
+    const int r_in = tid >> 3;
+    const int c_in = (tid & 7) << 2;
+    if (tile_r + r_in < R && tile_c + c_in < Cc) {
+        uint2 u = *reinterpret_cast<const uint2*>(x + (size_t)(tile_r + r_in) * Cc + tile_c + c_in);
+        float2 a = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.x));
+        float2 b = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u.y));
+        uint32_t pk = __nv_cvt_float2_to_fp8x2(make_float2(a.x * scale, a.y * scale), __NV_SATFINITE, fmt)
+                    | ((uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(b.x * scale, b.y * scale), __NV_SATFINITE, fmt) << 16);
+        *reinterpret_cast<uint32_t*>(&t[r_in][c_in]) = pk;
+        if (y_row) {
+            *reinterpret_cast<uint32_t*>(y_row + (size_t)(tile_r + r_in) * Cc + tile_c + c_in) = pk;
+        }
+    }
+    __syncthreads();
+
+    const int c_out = tid >> 3;
+    const int r_out = (tid & 7) << 2;
+    if (tile_c + c_out < Cc && tile_r + r_out < R) {
+        uint32_t pk = (uint32_t)t[r_out + 0][c_out]
+                    | ((uint32_t)t[r_out + 1][c_out] << 8)
+                    | ((uint32_t)t[r_out + 2][c_out] << 16)
+                    | ((uint32_t)t[r_out + 3][c_out] << 24);
+        *reinterpret_cast<uint32_t*>(y_col + (size_t)(tile_c + c_out) * R + tile_r + r_out) = pk;
+    }
+}
+
+// Pure 1-byte FP8 weight transpose W_q8[R][Cc] -> out[Cc][R] for pre-quantized backward weights.
+__global__ void transpose_u8_vec4_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int R, int Cc) {
+    __shared__ uint8_t t[32][36];
+    const int tid = threadIdx.x;
+    const int tile_c = blockIdx.x * 32;
+    const int tile_r = blockIdx.y * 32;
+    const int r_in = tid >> 3;
+    const int c_in = (tid & 7) << 2;
+    if (tile_r + r_in < R && tile_c + c_in < Cc) {
+        *reinterpret_cast<uint32_t*>(&t[r_in][c_in]) =
+            *reinterpret_cast<const uint32_t*>(src + (size_t)(tile_r + r_in) * Cc + tile_c + c_in);
+    }
+    __syncthreads();
+    const int c_out = tid >> 3;
+    const int r_out = (tid & 7) << 2;
+    if (tile_c + c_out < Cc && tile_r + r_out < R) {
+        uint32_t pk = (uint32_t)t[r_out + 0][c_out]
+                    | ((uint32_t)t[r_out + 1][c_out] << 8)
+                    | ((uint32_t)t[r_out + 2][c_out] << 16)
+                    | ((uint32_t)t[r_out + 3][c_out] << 24);
+        *reinterpret_cast<uint32_t*>(dst + (size_t)(tile_c + c_out) * R + tile_r + r_out) = pk;
+    }
+}
+
+__global__ void transpose_u8_vec8_64_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int R, int Cc) {
+    __shared__ __align__(8) uint8_t t[64][72];
+    const int tid = threadIdx.x, tc = blockIdx.x * 64, tr = blockIdx.y * 64;
+    const int ri0 = tid >> 3, ci = (tid & 7) << 3;
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int ri = ri0 + p * 32;
+        if (tr + ri < R && tc + ci < Cc) {
+            *reinterpret_cast<uint2*>(&t[ri][ci]) =
+                *reinterpret_cast<const uint2*>(src + (size_t)(tr + ri) * Cc + tc + ci);
+        }
+    }
+    __syncthreads();
+    const int co0 = tid >> 3, ro = (tid & 7) << 3;
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int co = co0 + p * 32;
+        if (tc + co < Cc && tr + ro < R) {
+            uint2 pk;
+            pk.x = (uint32_t)t[ro + 0][co] | ((uint32_t)t[ro + 1][co] << 8)
+                 | ((uint32_t)t[ro + 2][co] << 16) | ((uint32_t)t[ro + 3][co] << 24);
+            pk.y = (uint32_t)t[ro + 4][co] | ((uint32_t)t[ro + 5][co] << 8)
+                 | ((uint32_t)t[ro + 6][co] << 16) | ((uint32_t)t[ro + 7][co] << 24);
+            *reinterpret_cast<uint2*>(dst + (size_t)(tc + co) * R + tr + ro) = pk;
+        }
+    }
+}
+
+static inline void launch_transpose_u8(const uint8_t* src, uint8_t* dst, int R, int Cc, cudaStream_t s) {
+    if (((R | Cc) & 7) == 0 && ((((size_t)src | (size_t)dst) & 7) == 0)) {
+        dim3 g((Cc + 63) / 64, (R + 63) / 64);
+        transpose_u8_vec8_64_kernel<<<g, 256, 0, s>>>(src, dst, R, Cc);
+    } else {
+        dim3 g((Cc + 31) / 32, (R + 31) / 32);
+        transpose_u8_vec4_kernel<<<g, 256, 0, s>>>(src, dst, R, Cc);
+    }
+}
+
+// Launch zero-memset 2-stage partial amax reduction; returns nblks written in bmax.
+static int launch_amax_partials(const bf16* x, int n, float* bmax, cudaStream_t s) {
+    int blk = 256;
+    if ((n & 7) == 0 && (((size_t)x & 15) == 0)) {
+        int n8 = n >> 3;
+        int nblks = std::max(1, std::min((n8 + blk - 1) / blk, kMaxAmaxBlocks));
+        amax_bf16_part_vec8_kernel<<<nblks, blk, 0, s>>>(x, n8, bmax);
+        return nblks;
+    }
+    int n4 = n >> 2;
+    int nblks = std::max(1, std::min((n4 + blk - 1) / blk, kMaxAmaxBlocks));
+    amax_bf16_part_vec4_kernel<<<nblks, blk, 0, s>>>(x, n4, bmax);
+    return nblks;
+}
+
 // src is [rows][cols]; if tr, dst is [cols][rows]. n = rows*cols.
 static void quant_fp8(const bf16* x, uint8_t* y, int rows, int cols, bool tr, int e5,
-                      float* amax, float* inv, cudaStream_t s) {
-    int n = rows * cols, n4 = n / 4, blk = 256;
-    int grd = min((n4 + blk - 1) / blk, 1024);
-    cudaMemsetAsync(amax, 0, sizeof(float), s);
-    amax_bf16_kernel<<<grd, blk, 0, s>>>(x, n4, amax);
-    if (!tr) cast_fp8_kernel<<<grd, blk, 0, s>>>(x, y, n4, amax, inv, e5);
-    else {
+                      float* bmax, float* inv, cudaStream_t s) {
+    int n = rows * cols, blk = 256;
+    int nblks = launch_amax_partials(x, n, bmax, s);
+    bool v8 = ((n & 7) == 0) && ((((size_t)x & 15) == 0)) && ((((size_t)y & 7) == 0));
+    if (!tr) {
+        if (v8) {
+            int n8 = n >> 3;
+            cast_fp8_vec8_kernel<<<std::min((n8 + blk - 1) / blk, 512), blk, 0, s>>>(x, y, n8, bmax, nblks, inv, e5);
+        } else {
+            int n4 = n >> 2;
+            cast_fp8_kernel<<<std::min((n4 + blk - 1) / blk, 512), blk, 0, s>>>(x, y, n4, bmax, nblks, inv, e5);
+        }
+    } else if (((rows | cols) & 7) == 0 && ((((size_t)x & 15) == 0)) && ((((size_t)y & 7) == 0))) {
+        dim3 g((cols + 63) / 64, (rows + 63) / 64);
+        cast_fp8_T_vec8_64_kernel<<<g, 256, 0, s>>>(x, nullptr, y, rows, cols, bmax, nblks, inv, e5);
+    } else if (((rows | cols) & 3) == 0 && ((((size_t)x & 7) == 0)) && ((((size_t)y & 3) == 0))) {
+        dim3 g((cols + 31) / 32, (rows + 31) / 32);
+        cast_fp8_T_vec4_kernel<<<g, 256, 0, s>>>(x, nullptr, y, rows, cols, bmax, nblks, inv, e5);
+    } else {
         dim3 g((cols + 31) / 32, (rows + 31) / 32), b(32, 8);
-        cast_fp8_T_kernel<<<g, b, 0, s>>>(x, y, rows, cols, amax, inv, e5);
+        cast_fp8_T_kernel<<<g, b, 0, s>>>(x, y, rows, cols, bmax, nblks, inv, e5);
+    }
+}
+
+static void quant_fp8_dual(const bf16* x, uint8_t* y_row, uint8_t* y_col,
+                           int rows, int cols, int e5,
+                           float* bmax, float* inv, cudaStream_t s) {
+    int n = rows * cols;
+    int nblks = launch_amax_partials(x, n, bmax, s);
+    if (((rows | cols) & 7) == 0 && ((((size_t)x & 15) == 0)) &&
+        ((((size_t)y_row & 7) == 0)) && ((((size_t)y_col & 7) == 0))) {
+        dim3 g((cols + 63) / 64, (rows + 63) / 64);
+        cast_fp8_T_vec8_64_kernel<<<g, 256, 0, s>>>(x, y_row, y_col, rows, cols, bmax, nblks, inv, e5);
+    } else if (((rows | cols) & 3) == 0 && ((((size_t)x & 7) == 0)) &&
+               ((((size_t)y_row & 3) == 0)) && ((((size_t)y_col & 3) == 0))) {
+        dim3 g((cols + 31) / 32, (rows + 31) / 32);
+        cast_fp8_T_vec4_kernel<<<g, 256, 0, s>>>(x, y_row, y_col, rows, cols, bmax, nblks, inv, e5);
+    } else {
+        int blk = 256, n4 = n >> 2;
+        cast_fp8_kernel<<<std::min((n4 + blk - 1) / blk, 512), blk, 0, s>>>(x, y_row, n4, bmax, nblks, inv, e5);
+        dim3 g((cols + 31) / 32, (rows + 31) / 32), b(32, 8);
+        cast_fp8_T_kernel<<<g, b, 0, s>>>(x, y_col, rows, cols, bmax, nblks, inv, e5);
     }
 }
 
 // Non-static wrapper so full_engine.cu can fill the per-layer FP8 weight caches.
 void quant_fp8_device(const bf16* x, uint8_t* y, int rows, int cols, bool tr, int e5,
-                      float* d_amax, float* d_inv, cudaStream_t s) {
-    quant_fp8(x, y, rows, cols, tr, e5, d_amax, d_inv, s);
+                      float* /*unused_amax*/, float* d_inv, cudaStream_t s) {
+    quant_fp8(x, y, rows, cols, tr, e5, get_cublaslt().f8_bmax, d_inv, s);
+}
+
+static inline uint64_t fp8_plan_key(int M, int N, int K, int b_e5) {
+    return ((uint64_t)(uint32_t)M)
+         | ((uint64_t)(uint32_t)N << 16)
+         | ((uint64_t)(uint32_t)K << 32)
+         | ((uint64_t)(b_e5 & 1) << 48);
+}
+
+bool CublasLtEngine::run_fp8_plan(int M, int N, int K, int b_e5,
+                                  const void* A_ptr, const float* a_sc,
+                                  const void* B_ptr, const float* b_sc,
+                                  bf16* C_ptr, float beta_, cudaStream_t s) const {
+    const void* pa = a_sc;
+    const void* pb = b_sc;
+    CUBLAS_CHECK((cublasStatus_t)cublasLtMatmulDescSetAttribute(op_fp8, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &pa, sizeof(pa)));
+    CUBLAS_CHECK((cublasStatus_t)cublasLtMatmulDescSetAttribute(op_fp8, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &pb, sizeof(pb)));
+
+    const uint64_t key = fp8_plan_key(M, N, K, b_e5);
+    auto it = fp8_plan_cache.find(key);
+    size_t wsz = 32u << 20;
+    if (it == fp8_plan_cache.end()) {
+        Fp8GemmPlan plan;
+        CUBLAS_CHECK((cublasStatus_t)cublasLtMatrixLayoutCreate(&plan.la, CUDA_R_8F_E4M3, K, N, K));
+        CUBLAS_CHECK((cublasStatus_t)cublasLtMatrixLayoutCreate(&plan.lb, b_e5 ? CUDA_R_8F_E5M2 : CUDA_R_8F_E4M3, K, M, K));
+        CUBLAS_CHECK((cublasStatus_t)cublasLtMatrixLayoutCreate(&plan.lc, CUDA_R_16BF, N, M, N));
+        cublasLtMatmulPreference_t pref;
+        CUBLAS_CHECK((cublasStatus_t)cublasLtMatmulPreferenceCreate(&pref));
+        CUBLAS_CHECK((cublasStatus_t)cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsz, sizeof(wsz)));
+        cublasLtMatmulHeuristicResult_t r{}; int n = 0;
+        cublasStatus_t hs = (cublasStatus_t)cublasLtMatmulAlgoGetHeuristic(
+            lt, op_fp8, plan.la, plan.lb, plan.lc, plan.lc, pref, 1, &r, &n);
+        cublasLtMatmulPreferenceDestroy(pref);
+        plan.valid = (hs == CUBLAS_STATUS_SUCCESS && n > 0);
+        if (plan.valid) plan.algo = r.algo;
+        it = fp8_plan_cache.emplace(key, plan).first;
+    }
+    const Fp8GemmPlan& plan = it->second;
+    if (!plan.valid) return false;
+    float alpha = 1.f, beta = beta_;
+    cublasStatus_t st = (cublasStatus_t)cublasLtMatmul(
+        lt, op_fp8, &alpha, A_ptr, plan.la, B_ptr, plan.lb, &beta,
+        C_ptr, plan.lc, C_ptr, plan.lc, &plan.algo, lt_ws, wsz, s);
+    return st == CUBLAS_STATUS_SUCCESS;
 }
 
 void CublasLtEngine::gemm_fp8(int M, int N, int K, const bf16* X, const bf16* W, bf16* Y,
@@ -133,40 +482,37 @@ void CublasLtEngine::gemm_fp8(int M, int N, int K, const bf16* X, const bf16* W,
 void CublasLtEngine::gemm_fp8_ex(int M, int N, int K, const bf16* X, const bf16* W, bf16* Y,
                                  bool xT, bool wT, bool grad, float beta_, cudaStream_t s) const {
     int e5 = grad ? 1 : 0;
-    if (xT) quant_fp8(X, x8, K, M, true, e5, f8_stat + 0, f8_stat + 2, s);
-    else    quant_fp8(X, x8, M, K, false, e5, f8_stat + 0, f8_stat + 2, s);
-    if (wT) quant_fp8(W, w8, K, N, true, 0, f8_stat + 1, f8_stat + 3, s);
-    else    quant_fp8(W, w8, N, K, false, 0, f8_stat + 1, f8_stat + 3, s);
+    float* inv_x  = f8_stat + 8;
+    float* inv_w  = f8_stat + 12;
+    if (xT) quant_fp8(X, x8, K, M, true, e5, f8_bmax, inv_x, s);
+    else    quant_fp8(X, x8, M, K, false, e5, f8_bmax, inv_x, s);
+    if (wT) quant_fp8(W, w8, K, N, true, 0, f8_bmax, inv_w, s);
+    else    quant_fp8(W, w8, N, K, false, 0, f8_bmax, inv_w, s);
 
-    cublasLtMatmulDesc_t op;
-    CUBLAS_CHECK((cublasStatus_t)cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
-    cublasOperation_t T = CUBLAS_OP_T, Nn = CUBLAS_OP_N;
-    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &T, sizeof(T));
-    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &Nn, sizeof(Nn));
-    const void* a_sc = f8_stat + 3;   // W inverse scale
-    const void* b_sc = f8_stat + 2;   // X inverse scale
-    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc, sizeof(a_sc));
-    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc, sizeof(b_sc));
+    if (!run_fp8_plan(M, N, K, e5, w8, inv_w, x8, inv_x, Y, beta_, s)) {
+        throw std::runtime_error("[cuBLASLt] no FP8 algo");
+    }
+}
 
-    cublasLtMatrixLayout_t la, lb, lc;
-    cublasLtMatrixLayoutCreate(&la, CUDA_R_8F_E4M3, K, N, K);
-    cublasLtMatrixLayoutCreate(&lb, grad ? CUDA_R_8F_E5M2 : CUDA_R_8F_E4M3, K, M, K);
-    cublasLtMatrixLayoutCreate(&lc, CUDA_R_16BF, N, M, N);
+void CublasLtEngine::quant_fp8_act(int M, int K, const bf16* X, uint8_t* x_q8_dst,
+                                   uint8_t* X_q8_T, float* d_inv_x, cudaStream_t s) const {
+    if (!fp8_fwd || M < 64 || (M % 16 != 0)) return;
+    if (X_q8_T) quant_fp8_dual(X, x_q8_dst, X_q8_T, M, K, 0, f8_bmax, d_inv_x, s);
+    else        quant_fp8(X, x_q8_dst, M, K, false, 0, f8_bmax, d_inv_x, s);
+}
 
-    cublasLtMatmulPreference_t pref;
-    cublasLtMatmulPreferenceCreate(&pref);
-    size_t wsz = 32u << 20;
-    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsz, sizeof(wsz));
-    cublasLtMatmulHeuristicResult_t r; int n = 0;
-    cublasLtMatmulAlgoGetHeuristic(lt, op, la, lb, lc, lc, pref, 1, &r, &n);
-    if (!n) throw std::runtime_error("[cuBLASLt] no FP8 algo");
-
-    float alpha = 1.f, beta = beta_;
-    CUBLAS_CHECK((cublasStatus_t)cublasLtMatmul(lt, op, &alpha, w8, la, x8, lb, &beta,
-                                                Y, lc, Y, lc, &r.algo, lt_ws, wsz, s));
-    cublasLtMatmulPreferenceDestroy(pref);
-    cublasLtMatrixLayoutDestroy(la); cublasLtMatrixLayoutDestroy(lb); cublasLtMatrixLayoutDestroy(lc);
-    cublasLtMatmulDescDestroy(op);
+void CublasLtEngine::gemm_fp8_cached_prequant_x(int M, int N, int K,
+                                                 const bf16* X_bf16, const bf16* W_bf16,
+                                                 const uint8_t* X_q8, const float* d_inv_x,
+                                                 const uint8_t* W_q8, const float* d_inv_w,
+                                                 bf16* Y, cudaStream_t s) const {
+    if (!fp8_fwd || (M < 64) || (M % 16 != 0)) {
+        gemm({M, N, K}, X_bf16, W_bf16, Y, 1.f, 0.f, s);
+        return;
+    }
+    if (!run_fp8_plan(M, N, K, 0, W_q8, d_inv_w, X_q8, d_inv_x, Y, 0.f, s)) {
+        gemm({M, N, K}, X_bf16, W_bf16, Y, 1.f, 0.f, s);
+    }
 }
 
 // gemm_fp8_cached: W already quantized in W_q8 (E4M3, [N,K] row-major), d_inv_w device ptr to inv scale.
@@ -175,64 +521,88 @@ void CublasLtEngine::gemm_fp8_cached(int M, int N, int K,
                                       const bf16* X, const bf16* W_bf16,
                                       const uint8_t* W_q8, const float* d_inv_w,
                                       bf16* Y, cudaStream_t s) const {
-    if (!fp8_fwd || (M % 16 != 0)) {
+    if (!fp8_fwd || (M < 64) || (M % 16 != 0)) {
         gemm({M, N, K}, X, W_bf16, Y, 1.f, 0.f, s);
         return;
     }
-
-    cublasLtMatmulDesc_t op;
-    CUBLAS_CHECK((cublasStatus_t)cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
-    cublasOperation_t T = CUBLAS_OP_T, Nn = CUBLAS_OP_N;
-    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &T, sizeof(T));
-    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &Nn, sizeof(Nn));
-    const void* a_sc = d_inv_w;        // pre-stored device inverse scale
-    const void* b_sc = f8_stat + 2;   // activation inverse scale (just computed)
-    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc, sizeof(a_sc));
-    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc, sizeof(b_sc));
-
-    cublasLtMatrixLayout_t la, lb, lc;
-    cublasLtMatrixLayoutCreate(&la, CUDA_R_8F_E4M3, K, N, K);
-    cublasLtMatrixLayoutCreate(&lb, CUDA_R_8F_E4M3, K, M, K);
-    cublasLtMatrixLayoutCreate(&lc, CUDA_R_16BF, N, M, N);
-
-    const auto key = std::make_tuple(M, N, K);
-    auto cached = fp8_algo_cache.find(key);
-    cublasLtMatmulAlgo_t algo{};
-    bool has_algo = false;
-    size_t wsz = 32u << 20;
-    if (cached != fp8_algo_cache.end()) {
-        algo = cached->second.algo;
-        has_algo = cached->second.valid;
-    } else {
-        cublasLtMatmulPreference_t pref;
-        CUBLAS_CHECK((cublasStatus_t)cublasLtMatmulPreferenceCreate(&pref));
-        CUBLAS_CHECK((cublasStatus_t)cublasLtMatmulPreferenceSetAttribute(
-            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsz, sizeof(wsz)));
-        cublasLtMatmulHeuristicResult_t r{}; int n = 0;
-        CUBLAS_CHECK((cublasStatus_t)cublasLtMatmulAlgoGetHeuristic(
-            lt, op, la, lb, lc, lc, pref, 1, &r, &n));
-        cublasLtMatmulPreferenceDestroy(pref);
-        has_algo = n > 0;
-        if (has_algo) algo = r.algo;
-        fp8_algo_cache.emplace(key, Fp8AlgoCacheEntry{algo, has_algo});
+    quant_fp8(X, x8, M, K, false, 0, f8_bmax, f8_stat + 8, s);
+    if (!run_fp8_plan(M, N, K, 0, W_q8, d_inv_w, x8, f8_stat + 8, Y, 0.f, s)) {
+        gemm({M, N, K}, X, W_bf16, Y, 1.f, 0.f, s);
     }
-    if (!has_algo) {
-        cublasLtMatrixLayoutDestroy(la); cublasLtMatrixLayoutDestroy(lb); cublasLtMatrixLayoutDestroy(lc);
-        cublasLtMatmulDescDestroy(op);
-        // Small dynamic expert batches can lack an FP8 algorithm; keep them on BF16.
+}
+
+void CublasLtEngine::gemm_fp8_cached_dual(int M, int N, int K,
+                                           const bf16* X, const bf16* W_bf16,
+                                           const uint8_t* W_q8, const float* d_inv_w,
+                                           bf16* Y, uint8_t* X_q8_T, float* d_inv_x, cudaStream_t s) const {
+    if (!fp8_fwd || (M < 64) || (M % 16 != 0)) {
         gemm({M, N, K}, X, W_bf16, Y, 1.f, 0.f, s);
         return;
     }
-
-    quant_fp8(X, x8, M, K, false, 0, f8_stat + 0, f8_stat + 2, s);
-
-    float alpha = 1.f, beta = 0.f;
-    cublasStatus_t status = (cublasStatus_t)cublasLtMatmul(lt, op, &alpha, W_q8, la, x8, lb, &beta,
-                                                          Y, lc, Y, lc, &algo, lt_ws, wsz, s);
-    cublasLtMatrixLayoutDestroy(la); cublasLtMatrixLayoutDestroy(lb); cublasLtMatrixLayoutDestroy(lc);
-    cublasLtMatmulDescDestroy(op);
-    if (status != CUBLAS_STATUS_SUCCESS) {
+    quant_fp8_dual(X, x8, X_q8_T, M, K, 0, f8_bmax, d_inv_x, s);
+    if (!run_fp8_plan(M, N, K, 0, W_q8, d_inv_w, x8, d_inv_x, Y, 0.f, s)) {
         gemm({M, N, K}, X, W_bf16, Y, 1.f, 0.f, s);
+    }
+}
+
+void CublasLtEngine::gemm_fp8_bwd_dx(int M, int N, int K,
+                                       const bf16* dY, const bf16* W_bf16,
+                                       const uint8_t* W_q8, const float* d_inv_w,
+                                       bf16* dX, cudaStream_t s, float beta_) const {
+    GemmDesc d = {M, N, K};
+    const long long L = 16LL << 20;
+    bool ok = fp8_bwd && fp8_fwd && W_q8 && d_inv_w &&
+              M >= 64 && N >= 64 && K >= 64 &&
+              (M % 16 == 0) && (N % 16 == 0) && (K % 16 == 0) &&
+              (long long)N * K <= L && (long long)M * K <= L &&
+              ((K | N) & 3) == 0;
+    if (!ok) {
+        gemm_nn(d, dY, W_bf16, dX, 1.0f, beta_, s);
+        return;
+    }
+
+    quant_fp8(dY, x8, M, K, false, 1, f8_bmax, f8_stat + 8, s);
+    launch_transpose_u8(W_q8, w8, K, N, s);
+    if (!run_fp8_plan(M, N, K, 1, w8, d_inv_w, x8, f8_stat + 8, dX, beta_, s)) {
+        gemm_nn(d, dY, W_bf16, dX, 1.0f, beta_, s);
+    }
+}
+
+void CublasLtEngine::bwd_proj_fp8_cached(int M_tok, int D_out, int D_in, const bf16* dY,
+                                         const bf16* X_bf16, const uint8_t* X_q8_T, const float* d_inv_x,
+                                         const bf16* W_bf16, const uint8_t* W_q8,   const float* d_inv_w,
+                                         bf16* dW, bf16* dX, float beta_dw, float beta_dx,
+                                         bool skip_dx, cudaStream_t s) const {
+    const long long L = 16LL << 20;
+    bool fp8_cache_ok = fp8_bwd && fp8_fwd && X_q8_T && d_inv_x && W_q8 && d_inv_w &&
+                        M_tok >= 64 && D_out >= 64 && D_in >= 64 &&
+                        ((M_tok | D_out | D_in) & 15) == 0 &&
+                        (long long)D_out * D_in <= L &&
+                        (long long)M_tok * D_out <= L &&
+                        (long long)M_tok * D_in <= L;
+    if (fp8_cache_ok) {
+        float* inv_dy = f8_stat + 8;
+        if (skip_dx) {
+            quant_fp8(dY, x8_T, M_tok, D_out, true, 1, f8_bmax, inv_dy, s);
+        } else {
+            quant_fp8_dual(dY, x8, x8_T, M_tok, D_out, 1, f8_bmax, inv_dy, s);
+        }
+        bool dw_ok = run_fp8_plan(D_out, D_in, M_tok, 1, X_q8_T, d_inv_x, x8_T, inv_dy, dW, beta_dw, s);
+        if (!dw_ok) {
+            gemm_tn({D_out, D_in, M_tok}, dY, X_bf16, dW, 1.0f, beta_dw, s);
+        }
+        if (!skip_dx) {
+            launch_transpose_u8(W_q8, w8, D_out, D_in, s);
+            if (!run_fp8_plan(M_tok, D_in, D_out, 1, w8, d_inv_w, x8, inv_dy, dX, beta_dx, s)) {
+                gemm_nn({M_tok, D_in, D_out}, dY, W_bf16, dX, 1.0f, beta_dx, s);
+            }
+        }
+        return;
+    }
+
+    gemm_tn({D_out, D_in, M_tok}, dY, X_bf16, dW, 1.0f, beta_dw, s);
+    if (!skip_dx) {
+        gemm_fp8_bwd_dx(M_tok, D_in, D_out, dY, W_bf16, W_q8, d_inv_w, dX, s, beta_dx);
     }
 }
 
@@ -312,13 +682,20 @@ CublasLtEngine& get_cublaslt() { return g_cublaslt; }
 // init — create cuBLAS handle, enable tensor ops
 // ---------------------------------------------------------------------------
 void CublasLtEngine::init(const JarvisConfig& cfg) {
-    fp8_algo_cache.clear();
+    fp8_plan_cache.clear();
+    fp8_plan_cache.reserve(512);
     CUBLAS_CHECK(cublasCreate(&handle));
     CUBLAS_CHECK((cublasStatus_t)cublasLtCreate(&lt));
+    CUBLAS_CHECK((cublasStatus_t)cublasLtMatmulDescCreate(&op_fp8, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    cublasOperation_t T = CUBLAS_OP_T, Nn = CUBLAS_OP_N;
+    CUBLAS_CHECK((cublasStatus_t)cublasLtMatmulDescSetAttribute(op_fp8, CUBLASLT_MATMUL_DESC_TRANSA, &T, sizeof(T)));
+    CUBLAS_CHECK((cublasStatus_t)cublasLtMatmulDescSetAttribute(op_fp8, CUBLASLT_MATMUL_DESC_TRANSB, &Nn, sizeof(Nn)));
     cudaMalloc(&lt_ws, 32u << 20);
     cudaMalloc(&x8, 16u << 20);
+    cudaMalloc(&x8_T, 16u << 20);
     cudaMalloc(&w8, 16u << 20);
-    cudaMalloc(&f8_stat, 4 * sizeof(float));
+    cudaMalloc(&f8_stat, 16 * sizeof(float));  // 4x 16-byte aligned scalar slots
+    cudaMalloc(&f8_bmax, kMaxAmaxBlocks * sizeof(float));
     grouped_capacity = cfg.n_experts;
     cudaMalloc(&grouped_ptrs_dev, (size_t)grouped_capacity * 3 * sizeof(void*));
     cudaMalloc(&grouped_dims_dev, (size_t)grouped_capacity * 7 * sizeof(int));
@@ -339,15 +716,23 @@ void CublasLtEngine::init(const JarvisConfig& cfg) {
 }
 
 void CublasLtEngine::destroy() {
-    fp8_algo_cache.clear();
+    for (auto& kv : fp8_plan_cache) {
+        if (kv.second.la) cublasLtMatrixLayoutDestroy(kv.second.la);
+        if (kv.second.lb) cublasLtMatrixLayoutDestroy(kv.second.lb);
+        if (kv.second.lc) cublasLtMatrixLayoutDestroy(kv.second.lc);
+    }
+    fp8_plan_cache.clear();
+    if (op_fp8)           { cublasLtMatmulDescDestroy(op_fp8); op_fp8 = nullptr; }
     if (grouped_ptrs_dev) { cudaFree(grouped_ptrs_dev); grouped_ptrs_dev = nullptr; }
     if (grouped_dims_dev) { cudaFree(grouped_dims_dev); grouped_dims_dev = nullptr; }
-    if (f8_stat) { cudaFree(f8_stat); f8_stat = nullptr; }
-    if (x8) { cudaFree(x8); x8 = nullptr; }
-    if (w8) { cudaFree(w8); w8 = nullptr; }
-    if (lt_ws) { cudaFree(lt_ws); lt_ws = nullptr; }
-    if (lt) { cublasLtDestroy(lt); lt = nullptr; }
-    if (handle) { cublasDestroy(handle); handle = nullptr; }
+    if (f8_bmax)          { cudaFree(f8_bmax); f8_bmax = nullptr; }
+    if (f8_stat)          { cudaFree(f8_stat); f8_stat = nullptr; }
+    if (x8)               { cudaFree(x8); x8 = nullptr; }
+    if (x8_T)             { cudaFree(x8_T); x8_T = nullptr; }
+    if (w8)               { cudaFree(w8); w8 = nullptr; }
+    if (lt_ws)            { cudaFree(lt_ws); lt_ws = nullptr; }
+    if (lt)               { cublasLtDestroy(lt); lt = nullptr; }
+    if (handle)           { cublasDestroy(handle); handle = nullptr; }
 }
 
 void CublasLtEngine::autotune_algorithms(const JarvisConfig& cfg) {

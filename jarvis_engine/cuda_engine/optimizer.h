@@ -43,7 +43,8 @@ void launch_adamw_fused(
     const float*   d_bc2,
     const float*   d_clip_coef,
     const float*   d_lr,
-    int N, cudaStream_t s
+    int N, cudaStream_t s,
+    float*         abs_mean_out = nullptr
 );
 
 // ---------------------------------------------------------------------------

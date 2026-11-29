@@ -10,16 +10,30 @@ struct JarvisEngine {
     JarvisConfig    cfg;
     JarvisParams    params;
     JarvisWorkspace ws;
-    int             step_count    = 0;
-    bool            graph_captured = false;
+    int             step_count        = 0;
+    bool            graph_captured    = false;
     bool            fp8_weights_ready = false;
+    bool            weights_quantized = false;
+    bool            alpha_ready       = false;
+
+    // Cached runtime env toggles (refreshed on init/step)
+    bool            opt_sparse_moe    = true;
+    bool            opt_relu2         = false;
+    bool            opt_aux_free      = false;
+    bool            opt_paper_fid     = false;
+    bool            opt_fp8_fwd       = false;
+    bool            opt_fp8_bwd       = false;
+    float           opt_router_noise  = 0.1f;
 
     // RoPE sinusoidal tables
     float* rope_cos    = nullptr;
     float* rope_sin    = nullptr;
 
-    // Ternary quantization scratch (alpha scalar)
+    // Ternary quantization scratch (4 * L alpha scalars)
     float* quant_alpha = nullptr;
+
+    // Pinned host copy of per-[ustep, layer] expert counts for zero-sync sparse backward
+    int*   sparse_counts_pinned = nullptr;
 
     // Lifecycle
     void init(const JarvisConfig& config, int device = 0);
@@ -41,6 +55,7 @@ struct JarvisEngine {
     void backward_microstep(int ustep, float grad_scale);
     void optimizer_step();
     void quantize_all_weights();
+    void refresh_runtime_flags();
 };
 
 JarvisEngine& get_engine();

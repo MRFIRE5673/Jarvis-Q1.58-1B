@@ -179,6 +179,8 @@ static void py_load_weight_np(const std::string& key, const py::array_t<float>& 
 
     auto& e = get_engine();
     e.fp8_weights_ready = false;
+    e.weights_quantized = false;
+    e.alpha_ready = false;
     auto& p = e.params;
     const auto& cfg = e.cfg;
 

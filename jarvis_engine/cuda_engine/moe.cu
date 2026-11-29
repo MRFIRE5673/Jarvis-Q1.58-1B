@@ -161,13 +161,35 @@ __global__ void expert_offsets_kernel(const int* counts, int* offsets, int E) {
     int total = 0;
     offsets[0] = 0;
     for (int e = 0; e < E; ++e) {
-        total += counts[e];
+        total += (counts[e] + 15) & ~15;
         offsets[e + 1] = total;
     }
 }
 
 void launch_expert_offsets(const int* counts, int* offsets, int E, cudaStream_t s) {
     expert_offsets_kernel<<<1, 1, 0, s>>>(counts, offsets, E);
+    CUDA_CHECK_LAST();
+}
+
+__global__ void zero_expert_tails_kernel(
+    __nv_bfloat16* __restrict__ buf,
+    const int*     __restrict__ counts,
+    const int*     __restrict__ offsets,
+    int dim
+) {
+    int e = blockIdx.x;
+    int cnt = counts[e];
+    int padded = (cnt + 15) & ~15;
+    int r = cnt + blockIdx.y;
+    if (r >= padded) return;
+    uint4 zero = make_uint4(0, 0, 0, 0);
+    uint4* row = reinterpret_cast<uint4*>(buf + ((size_t)offsets[e] + r) * dim);
+    for (int v = threadIdx.x; v < dim / 8; v += blockDim.x) row[v] = zero;
+}
+
+void launch_zero_expert_tails(__nv_bfloat16* buf, const int* counts, const int* offsets,
+                              int E, int dim, cudaStream_t s) {
+    zero_expert_tails_kernel<<<dim3(E, 15), 256, 0, s>>>(buf, counts, offsets, dim);
     CUDA_CHECK_LAST();
 }
 
@@ -274,28 +296,38 @@ __global__ void sparse_combine_fwd_kernel(
     int NT, int K, int C
 ) {
     int tok = blockIdx.x;
-    int vec = threadIdx.x;
-    if (vec >= C / 8) return;
-    int col = vec * 8;
+    int col = threadIdx.x * 8;
+    if (col >= C) return;
     float v[8] = {};
     if (x_residual) {
-        const uint4* xr = reinterpret_cast<const uint4*>(x_residual + (size_t)tok * C + col);
-        const __nv_bfloat16* xrv = reinterpret_cast<const __nv_bfloat16*>(xr);
+        uint4 xr = *reinterpret_cast<const uint4*>(x_residual + (size_t)tok * C + col);
+        const __nv_bfloat162* xrb = reinterpret_cast<const __nv_bfloat162*>(&xr);
         #pragma unroll
-        for (int j = 0; j < 8; ++j) v[j] = __bfloat162float(xrv[j]);
+        for (int j = 0; j < 4; ++j) {
+            float2 xf = __bfloat1622float2(xrb[j]);
+            v[j * 2 + 0] = xf.x;
+            v[j * 2 + 1] = xf.y;
+        }
     }
-    for (int j = 0; j < 8; ++j) {
-        for (int k = 0; k < K; ++k) {
-            int e = topk_idx[tok * K + k];
-            int pos = route_pos[tok * K + k];
-            v[j] += gates[tok * K + k] * __bfloat162float(
-                expert_out[((size_t)offsets[e] + pos) * C + col + j]);
+    for (int k = 0; k < K; ++k) {
+        int e = topk_idx[tok * K + k];
+        int pos = route_pos[tok * K + k];
+        float g = gates[tok * K + k];
+        uint4 ue = *reinterpret_cast<const uint4*>(expert_out + ((size_t)offsets[e] + pos) * C + col);
+        const __nv_bfloat162* eb = reinterpret_cast<const __nv_bfloat162*>(&ue);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 ef = __bfloat1622float2(eb[j]);
+            v[j * 2 + 0] += g * ef.x;
+            v[j * 2 + 1] += g * ef.y;
         }
     }
     uint4 packed;
-    __nv_bfloat16* pv = reinterpret_cast<__nv_bfloat16*>(&packed);
+    __nv_bfloat162* pv = reinterpret_cast<__nv_bfloat162*>(&packed);
     #pragma unroll
-    for (int j = 0; j < 8; ++j) pv[j] = __float2bfloat16(v[j]);
+    for (int j = 0; j < 4; ++j) {
+        pv[j] = __float22bfloat162_rn(make_float2(v[j * 2 + 0], v[j * 2 + 1]));
+    }
     *reinterpret_cast<uint4*>(out + (size_t)tok * C + col) = packed;
 }
 
@@ -304,7 +336,7 @@ void launch_sparse_combine_fwd(
     const int* topk_idx, const int* route_pos, const int* offsets,
     const float* topk_gates, __nv_bfloat16* moe_out, int NT, int K, int C, cudaStream_t s
 ) {
-    sparse_combine_fwd_kernel<<<NT, 128, 0, s>>>(
+    sparse_combine_fwd_kernel<<<NT, C / 8, 0, s>>>(
         expert_out, x_residual, topk_idx, route_pos, offsets, topk_gates, moe_out, NT, K, C);
     CUDA_CHECK_LAST();
 }
@@ -320,18 +352,35 @@ __global__ void sparse_combine_bwd_kernel(
     int tok = blockIdx.x;
     __shared__ float sums[2][32];
     float local[2] = {0.f, 0.f};
-    for (int i = threadIdx.x; i < C; i += blockDim.x) {
-        float g = __bfloat162float(dm[(size_t)tok * C + i]);
+    const int n8 = C >> 3;
+    for (int v = threadIdx.x; v < n8; v += blockDim.x) {
+        int col = v * 8;
+        uint4 udm = *reinterpret_cast<const uint4*>(dm + (size_t)tok * C + col);
+        const __nv_bfloat162* dmb = reinterpret_cast<const __nv_bfloat162*>(&udm);
+        float2 dmf[4] = {
+            __bfloat1622float2(dmb[0]), __bfloat1622float2(dmb[1]),
+            __bfloat1622float2(dmb[2]), __bfloat1622float2(dmb[3])
+        };
         for (int k = 0; k < K; ++k) {
             int e = topk_idx[tok * K + k];
             int pos = route_pos[tok * K + k];
-            dy[((size_t)offsets[e] + pos) * C + i] = __float2bfloat16(g * gates[tok * K + k]);
-            local[k] += g * __bfloat162float(expert_out[((size_t)offsets[e] + pos) * C + i]);
+            size_t eo_off = ((size_t)offsets[e] + pos) * C + col;
+            float g = gates[tok * K + k];
+            uint4 ueo = *reinterpret_cast<const uint4*>(expert_out + eo_off);
+            const __nv_bfloat162* eob = reinterpret_cast<const __nv_bfloat162*>(&ueo);
+            uint4 udy;
+            __nv_bfloat162* dyb = reinterpret_cast<__nv_bfloat162*>(&udy);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 eof = __bfloat1622float2(eob[j]);
+                dyb[j] = __float22bfloat162_rn(make_float2(dmf[j].x * g, dmf[j].y * g));
+                local[k] += dmf[j].x * eof.x + dmf[j].y * eof.y;
+            }
+            *reinterpret_cast<uint4*>(dy + eo_off) = udy;
         }
     }
     for (int k = 0; k < K; ++k) {
-        float v = local[k];
-        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffff, v, off);
+        float v = warp_sum(local[k]);
         if ((threadIdx.x & 31) == 0) sums[k][threadIdx.x >> 5] = v;
     }
     __syncthreads();
@@ -349,7 +398,8 @@ void launch_sparse_combine_bwd(
     const int* topk_idx, const int* route_pos, const int* offsets, const float* topk_gates,
     __nv_bfloat16* dy, float* dg, int NT, int K, int C, cudaStream_t s
 ) {
-    sparse_combine_bwd_kernel<<<NT, 256, 0, s>>>(
+    int blk = (C >= 256 && (C & 7) == 0) ? min(C / 8, 256) : 256;
+    sparse_combine_bwd_kernel<<<NT, blk, 0, s>>>(
         dm, expert_out, topk_idx, route_pos, offsets, topk_gates, dy, dg, NT, K, C);
     CUDA_CHECK_LAST();
 }
@@ -361,15 +411,30 @@ __global__ void sparse_input_grad_combine_kernel(
     int NT, int K, int C
 ) {
     int tok = blockIdx.x;
-    for (int i = threadIdx.x; i < C; i += blockDim.x) {
-        float sum = 0.0f;
+    const int n8 = C >> 3;
+    for (int v = threadIdx.x; v < n8; v += blockDim.x) {
+        int col = v * 8;
+        float sum[8] = {};
         for (int k = 0; k < K; ++k) {
             int flat = tok * K + k;
             int e = topk_idx[flat];
             int pos = route_pos[flat];
-            sum += __bfloat162float(route_dx[((size_t)offsets[e] + pos) * C + i]);
+            uint4 ur = *reinterpret_cast<const uint4*>(route_dx + ((size_t)offsets[e] + pos) * C + col);
+            const __nv_bfloat162* rb = reinterpret_cast<const __nv_bfloat162*>(&ur);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 rf = __bfloat1622float2(rb[j]);
+                sum[j * 2 + 0] += rf.x;
+                sum[j * 2 + 1] += rf.y;
+            }
         }
-        dx[(size_t)tok * C + i] = __float2bfloat16(sum);
+        uint4 udx;
+        __nv_bfloat162* dxb = reinterpret_cast<__nv_bfloat162*>(&udx);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            dxb[j] = __float22bfloat162_rn(make_float2(sum[j * 2 + 0], sum[j * 2 + 1]));
+        }
+        *reinterpret_cast<uint4*>(dx + (size_t)tok * C + col) = udx;
     }
 }
 
@@ -377,7 +442,8 @@ void launch_sparse_input_grad_combine(
     const __nv_bfloat16* route_dx, const int* topk_idx, const int* route_pos,
     const int* offsets, __nv_bfloat16* dx, int NT, int K, int C, cudaStream_t s
 ) {
-    sparse_input_grad_combine_kernel<<<NT, 256, 0, s>>>(
+    int blk = (C >= 256 && (C & 7) == 0) ? min(C / 8, 256) : 256;
+    sparse_input_grad_combine_kernel<<<NT, blk, 0, s>>>(
         route_dx, topk_idx, route_pos, offsets, dx, NT, K, C);
     CUDA_CHECK_LAST();
 }
@@ -460,6 +526,17 @@ void launch_gelu_fwd_stash(
 //    the same unit → kills SM ILP. Scalar = one chain per thread = max ILP.
 //    This matches the observation in memory.md §4.3.
 // ===========================================================================
+__device__ __forceinline__ float d_gelu_scalar(float v) {
+    constexpr float kSqrt2Pi = 0.7978845608f;
+    constexpr float kCoef    = 0.044715f;
+    float x3  = v * v * v;
+    float arg = kSqrt2Pi * (v + kCoef * x3);
+    float th  = tanhf(arg);
+    float s2  = 1.0f - th * th;
+    return 0.5f * (1.0f + th) +
+           0.5f * v * s2 * kSqrt2Pi * (1.0f + 3.0f * kCoef * v * v);
+}
+
 __global__ void gelu_bwd_kernel(
     const __nv_bfloat16* __restrict__ x_pre,
     const __nv_bfloat16* __restrict__ grad_out,
@@ -468,28 +545,51 @@ __global__ void gelu_bwd_kernel(
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
-
-    constexpr float kSqrt2Pi = 0.7978845608f;
-    constexpr float kCoef    = 0.044715f;
-
     float v  = __bfloat162float(x_pre[i]);
     float go = __bfloat162float(grad_out[i]);
+    grad_x[i] = __float2bfloat16(d_gelu_scalar(v) * go);
+}
 
-    float x3   = v * v * v;
-    float arg  = kSqrt2Pi * (v + kCoef * x3);
-    float th   = tanhf(arg);
-    float s2   = 1.0f - th * th;  // sech²(arg)
-    float dgelu = 0.5f * (1.0f + th) +
-                  0.5f * v * s2 * kSqrt2Pi * (1.0f + 3.0f * kCoef * v * v);
-    grad_x[i] = __float2bfloat16(dgelu * go);
+__global__ void gelu_bwd_u4_kernel(
+    const __nv_bfloat16* __restrict__ x_pre,
+    const __nv_bfloat16* __restrict__ grad_out,
+    __nv_bfloat16*       __restrict__ grad_x,
+    int N, int N8
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < N8) {
+        uint4 vx = reinterpret_cast<const uint4*>(x_pre)[idx];
+        uint4 vg = reinterpret_cast<const uint4*>(grad_out)[idx];
+        __nv_bfloat162* bx = reinterpret_cast<__nv_bfloat162*>(&vx);
+        const __nv_bfloat162* bg = reinterpret_cast<const __nv_bfloat162*>(&vg);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fx = __bfloat1622float2(bx[j]);
+            float2 fg = __bfloat1622float2(bg[j]);
+            bx[j] = make_bfloat162(
+                __float2bfloat16(d_gelu_scalar(fx.x) * fg.x),
+                __float2bfloat16(d_gelu_scalar(fx.y) * fg.y));
+        }
+        reinterpret_cast<uint4*>(grad_x)[idx] = vx;
+    }
+    if (blockIdx.x == 0 && threadIdx.x < (N & 7)) {
+        int tail = (N8 << 3) + threadIdx.x;
+        float v  = __bfloat162float(x_pre[tail]);
+        float go = __bfloat162float(grad_out[tail]);
+        grad_x[tail] = __float2bfloat16(d_gelu_scalar(v) * go);
+    }
 }
 
 void launch_gelu_bwd(
     const __nv_bfloat16* x_pre, const __nv_bfloat16* grad_out,
     __nv_bfloat16* grad_x, int N, cudaStream_t s
 ) {
-    // SCALAR — 1 element per thread, no vectorization
-    gelu_bwd_kernel<<<(N + 255) / 256, 256, 0, s>>>(x_pre, grad_out, grad_x, N);
+    if (N >= 8 && ((((size_t)x_pre | (size_t)grad_out | (size_t)grad_x) & 15) == 0)) {
+        int N8 = N >> 3;
+        gelu_bwd_u4_kernel<<<(N8 + 255) / 256, 256, 0, s>>>(x_pre, grad_out, grad_x, N, N8);
+    } else {
+        gelu_bwd_kernel<<<(N + 255) / 256, 256, 0, s>>>(x_pre, grad_out, grad_x, N);
+    }
     CUDA_CHECK_LAST();
 }
 
@@ -674,14 +774,32 @@ __global__ void load_balance_kernel(
     float alpha_bal, int NT, int E, bool accumulate
 ) {
     __shared__ float sf[4], sp[4];
-    if (threadIdx.x < E) { sf[threadIdx.x] = 0.0f; sp[threadIdx.x] = 0.0f; }
-    __syncthreads();
+    float lf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float lp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float inv_nt = 1.0f / (float)NT;
+    const float half_inv_nt = 0.5f * inv_nt;
 
     for (int tok = threadIdx.x; tok < NT; tok += blockDim.x) {
-        for (int k = 0; k < 2; ++k)
-            atomicAdd(&sf[topk_idx[tok * 2 + k]], 0.5f / (float)NT);
-        for (int e = 0; e < E; ++e)
-            atomicAdd(&sp[e], probs[tok * E + e] / (float)NT);
+        int i0 = topk_idx[tok * 2];
+        int i1 = topk_idx[tok * 2 + 1];
+        lf[i0] += half_inv_nt;
+        lf[i1] += half_inv_nt;
+        int base = tok * E;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) lp[e] += probs[base + e] * inv_nt;
+    }
+
+    if (threadIdx.x < 4) { sf[threadIdx.x] = 0.0f; sp[threadIdx.x] = 0.0f; }
+    __syncthreads();
+
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        float vf = warp_sum(lf[e]);
+        float vp = warp_sum(lp[e]);
+        if ((threadIdx.x & 31) == 0) {
+            atomicAdd(&sf[e], vf);
+            atomicAdd(&sp[e], vp);
+        }
     }
     __syncthreads();
 
@@ -699,7 +817,7 @@ void launch_load_balance_loss(
     float* l_balance,
     float alpha_bal, int NT, int E, cudaStream_t s
 ) {
-    load_balance_kernel<<<1, 32, 0, s>>>(probs, topk_idx, l_balance, alpha_bal, NT, E, false);
+    load_balance_kernel<<<1, 256, 0, s>>>(probs, topk_idx, l_balance, alpha_bal, NT, E, false);
     CUDA_CHECK_LAST();
 }
 
@@ -707,7 +825,7 @@ void launch_accumulate_load_balance_loss(
     const float* probs, const int* topk_idx, float* l_balance,
     float alpha_bal, int NT, int E, cudaStream_t s
 ) {
-    load_balance_kernel<<<1, 32, 0, s>>>(probs, topk_idx, l_balance, alpha_bal, NT, E, true);
+    load_balance_kernel<<<1, 256, 0, s>>>(probs, topk_idx, l_balance, alpha_bal, NT, E, true);
     CUDA_CHECK_LAST();
 }
 
@@ -716,20 +834,28 @@ __global__ void load_balance_grad_kernel(
     __nv_bfloat16* __restrict__ dlogits, float alpha_bal, int NT, int E
 ) {
     __shared__ float fractions[4];
+    float lf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float half_inv_nt = 0.5f / (float)NT;
     if (threadIdx.x < E) fractions[threadIdx.x] = 0.0f;
     __syncthreads();
     for (int tok = threadIdx.x; tok < NT; tok += blockDim.x) {
-        atomicAdd(&fractions[topk_idx[tok * 2]], 0.5f / (float)NT);
-        atomicAdd(&fractions[topk_idx[tok * 2 + 1]], 0.5f / (float)NT);
+        lf[topk_idx[tok * 2]] += half_inv_nt;
+        lf[topk_idx[tok * 2 + 1]] += half_inv_nt;
+    }
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        float vf = warp_sum(lf[e]);
+        if ((threadIdx.x & 31) == 0 && e < E) atomicAdd(&fractions[e], vf);
     }
     __syncthreads();
+    const float scale = alpha_bal * (float)E / (float)NT;
     for (int tok = threadIdx.x; tok < NT; tok += blockDim.x) {
         int base = tok * E;
         float dot = 0.0f;
         for (int e = 0; e < E; ++e) dot += fractions[e] * probs[base + e];
         for (int e = 0; e < E; ++e) {
             float p = probs[base + e];
-            float g = alpha_bal * (float)E / (float)NT * p * (fractions[e] - dot);
+            float g = scale * p * (fractions[e] - dot);
             dlogits[base + e] = __float2bfloat16(__bfloat162float(dlogits[base + e]) + g);
         }
     }

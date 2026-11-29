@@ -229,6 +229,13 @@ struct JarvisWorkspace {
     float**   w1_inv    = nullptr;  // [L] -> [1] inv scale for w1_q8
     float**   w2_inv    = nullptr;  // [L] -> [1] inv scale for w2_q8
 
+    // Single-layer reusable transposed E4M3 activation cache for backward dW
+    uint8_t*  act_norm1_q8_T = nullptr;  // [C * NT]
+    uint8_t*  act_attn_q8_T  = nullptr;  // [C * NT]
+    uint8_t*  act_exp_q8_T   = nullptr;  // [C * route_rows_x] (NT in dense, NTK+E*16 in sparse)
+    uint8_t*  act_h1_q8_T    = nullptr;  // [hi * route_rows]
+    float*    act_inv        = nullptr;  // [(2 + 2*E) * 4] 16-byte aligned inv scale slots
+
     // Gradient buffers — reused across layers
     bf16*  d_x          = nullptr;  // [NT, C]   gradient flowing backward
     bf16*  d_norm1      = nullptr;  // [NT, C]
@@ -238,6 +245,7 @@ struct JarvisWorkspace {
     bf16*  d_moe        = nullptr;  // [NT, C]
     bf16*  d_dispatch   = nullptr;  // [NTK, C]
     bf16*  d_h1         = nullptr;  // [NTK, hi]
+    size_t d_h1_elems   = 0;
 
     // Weight gradient accumulators (per layer, accumulated over accum_steps)
     bf16** d_qkv_w      = nullptr;  // [L] → [3C, C]

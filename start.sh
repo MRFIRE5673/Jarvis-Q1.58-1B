@@ -88,8 +88,8 @@ run_sft() {
     export JARVIS_TRAIN_DATA="data/assistant_sft_tokens.npy"
     export JARVIS_TRAIN_MASK="data/assistant_sft_tokens_mask.npy"
     export JARVIS_TRAIN_TOKENS="20000000"
-    export JARVIS_LR="1e-4"
-    export JARVIS_MOE_SPARSE="0"
+    export JARVIS_LR="1.5e-4"
+    export JARVIS_MOE_SPARSE="${JARVIS_MOE_SPARSE:-1}"
     ensure_sft_data
     echo "Baseline held-out loss before SFT:"
     $PYTHON_BIN jarvis_engine/evaluate_jarvis.py --skip-train-eval --skip-gen --eval-file "data/assistant_sft_tokens_holdout.txt" --num-windows 128 --seq-len 256 --device "$JARVIS_DEVICE" || true

@@ -86,9 +86,12 @@ extern void launch_reflective_penalty_bwd(const bf16*, float*, bf16*, float, flo
 // ternary.cu (launchers only — NOT #included)
 extern void launch_ternary_abs_mean(const float*, float*, int, cudaStream_t);
 extern void launch_ternary_quantize(const float*, const float*, bf16*, int, cudaStream_t);
+extern void launch_ternary_quantize_fp8(const float*, const float*, bf16*, uint8_t*, float*, int, cudaStream_t);
 extern void launch_ternary_ste_mask(const float*, const float*, bf16*, int, cudaStream_t);
+extern void launch_ternary_ste_mask_norm_sq(const float*, const float*, bf16*, float*, int, cudaStream_t);
 extern void launch_paper_ternary_quantize(const float*, bf16*, int, cudaStream_t);
 extern void launch_paper_ternary_ste_mask(const float*, bf16*, int, cudaStream_t);
+extern void launch_paper_ternary_ste_mask_norm_sq(const float*, bf16*, float*, int, cudaStream_t);
 
 // backward.cu
 extern void launch_grad_accum(const bf16*, bf16*, float, int, cudaStream_t);
@@ -97,8 +100,8 @@ extern void launch_router_bwd(const float*, const float*, const int*, bf16*, int
 // core_kernels.cu / liquid_state_fusion.cu (correct fwd/bwd path)
 extern void launch_rmsnorm_fwd(const bf16*, const bf16*, bf16*, bf16*, int, int, cudaStream_t);
 extern void launch_rmsnorm_bwd(const bf16*, const bf16*, const bf16*, const bf16*, bf16*, float*, int, int, cudaStream_t);
-extern void launch_attn_fwd2(const bf16*, const float*, const float*, const float*, bf16*, bf16*, bf16*, int, int, int, int, int, cudaStream_t);
-extern void launch_attn_bwd2(const bf16*, const float*, const float*, const float*, const bf16*, bf16*, const bf16*, const bf16*, int, int, int, int, int, cudaStream_t);
+extern void launch_attn_fwd2(const bf16*, const float*, const float*, const float*, bf16*, bf16*, bf16*, int, int, int, int, int, cudaStream_t, bf16* = nullptr, size_t = 0);
+extern void launch_attn_bwd2(const bf16*, const float*, const float*, const float*, const bf16*, bf16*, const bf16*, const bf16*, int, int, int, int, int, cudaStream_t, bf16* = nullptr, size_t = 0);
 extern void launch_moe_combine_fwd(const bf16*, const bf16*, const int*, const float*, bf16*, int, int, cudaStream_t);
 extern void launch_moe_combine_bwd(const bf16*, const bf16*, const int*, const float*, bf16*, float*, int, int, int, cudaStream_t);
 extern void launch_router_bwd2(const float*, const int*, const float*, bf16*, int, cudaStream_t);
@@ -119,34 +122,41 @@ extern void quant_fp8_device(const bf16* x, uint8_t* y, int rows, int cols, bool
                              float* d_amax, float* d_inv, cudaStream_t s);
 
 // ---------------------------------------------------------------------------
-static void quantize_weight(float* fp32, float* alpha_scratch,
-                             bf16* bf16_out, int N, cudaStream_t s) {
-    const char* fidelity = std::getenv("JARVIS_PAPER_FIDELITY");
-    if (fidelity && (fidelity[0] == '1' || fidelity[0] == 'y' || fidelity[0] == 'Y')) {
+static void quantize_weight(float* fp32, float* alpha_slot,
+                            bf16* bf16_out, uint8_t* fp8_out, float* fp8_inv,
+                            int N, bool paper_fidelity, bool skip_abs_mean,
+                            float* fp8_amax, cudaStream_t s) {
+    if (paper_fidelity) {
         launch_paper_ternary_quantize(fp32, bf16_out, N, s);
+        if (fp8_out) quant_fp8_device(bf16_out, fp8_out, 1, N, false, 0, fp8_amax, fp8_inv, s);
         return;
     }
-    launch_ternary_abs_mean(fp32, alpha_scratch, N, s);
-    launch_ternary_quantize(fp32, alpha_scratch, bf16_out, N, s);
+    if (!skip_abs_mean) launch_ternary_abs_mean(fp32, alpha_slot, N, s);
+    if (fp8_out) {
+        launch_ternary_quantize_fp8(fp32, alpha_slot, bf16_out, fp8_out, fp8_inv, N, s);
+    } else {
+        launch_ternary_quantize(fp32, alpha_slot, bf16_out, N, s);
+    }
 }
 
-static void mask_ternary_gradient(float* fp32, float* alpha_scratch,
-                                  bf16* grad, int N, cudaStream_t s) {
-    const char* fidelity = std::getenv("JARVIS_PAPER_FIDELITY");
-    if (fidelity && (fidelity[0] == '1' || fidelity[0] == 'y' || fidelity[0] == 'Y')) {
-        launch_paper_ternary_ste_mask(fp32, grad, N, s);
+static void mask_and_norm_ternary_gradient(float* fp32, const float* alpha_slot,
+                                           bf16* grad, float* grad_norm_sq,
+                                           int N, bool paper_fidelity, cudaStream_t s) {
+    if (paper_fidelity) {
+        launch_paper_ternary_ste_mask_norm_sq(fp32, grad, grad_norm_sq, N, s);
         return;
     }
-    launch_ternary_abs_mean(fp32, alpha_scratch, N, s);
-    launch_ternary_ste_mask(fp32, alpha_scratch, grad, N, s);
+    // alpha_slot already holds absmean(|W|) from forward's quantize_all_weights().
+    launch_ternary_ste_mask_norm_sq(fp32, alpha_slot, grad, grad_norm_sq, N, s);
 }
 
-static bool sparse_moe_enabled() {
-    const char* v = std::getenv("JARVIS_MOE_SPARSE");
-    return v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y');
+static bool env_flag(const char* name, bool def_val = false) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return def_val;
+    return (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || std::strcmp(v, "true") == 0);
 }
 
-static bool use_relu2() {
+static bool env_relu2() {
     const char* v = std::getenv("JARVIS_ACTIVATION");
     return v && (std::strcmp(v, "relu2") == 0 || std::strcmp(v, "squared_relu") == 0);
 }
@@ -155,24 +165,36 @@ static bool aux_loss_free_enabled(const JarvisConfig& cfg) {
     const char* v = std::getenv("JARVIS_AUX_FREE");
     if (v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y')) return true;
     if (v && (v[0] == '0' || v[0] == 'n' || v[0] == 'N')) return false;
-    // Default to aux-free when balance_alpha is 0
     return cfg.balance_alpha <= 0.0f;
 }
 
-static float router_noise_std() {
+static float env_router_noise_std() {
     const char* v = std::getenv("JARVIS_ROUTER_NOISE");
     if (!v) return 0.1f;
     float sigma = std::strtof(v, nullptr);
     return sigma > 0.0f ? sigma : 0.0f;
 }
 
-static std::vector<int> read_expert_counts(JarvisWorkspace& ws, int experts,
-                                           cudaStream_t stream) {
-    std::vector<int> counts((size_t)experts);
-    CUDA_CHECK(cudaMemcpyAsync(counts.data(), ws.expert_counts,
+void JarvisEngine::refresh_runtime_flags() {
+    bool prev_fp8    = opt_fp8_fwd;
+    opt_sparse_moe   = env_flag("JARVIS_MOE_SPARSE", false);
+    opt_relu2        = env_relu2();
+    opt_aux_free     = aux_loss_free_enabled(cfg);
+    opt_paper_fid    = env_flag("JARVIS_PAPER_FIDELITY", false);
+    opt_fp8_fwd      = env_flag("JARVIS_FP8", false);
+    opt_fp8_bwd      = env_flag("JARVIS_FP8_BWD", false);
+    opt_router_noise = env_router_noise_std();
+    if (opt_fp8_fwd && (!prev_fp8 || !fp8_weights_ready)) {
+        weights_quantized = false;
+        alpha_ready = false;
+    }
+}
+
+static void read_expert_counts(const int* dev_counts, int* host_counts, int experts,
+                               cudaStream_t stream) {
+    CUDA_CHECK(cudaMemcpyAsync(host_counts, dev_counts,
                                (size_t)experts * sizeof(int), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    return counts;
 }
 
 // ===========================================================================
@@ -180,6 +202,10 @@ static std::vector<int> read_expert_counts(JarvisWorkspace& ws, int experts,
 // ===========================================================================
 void JarvisEngine::init(const JarvisConfig& config, int device) {
     cfg = config;
+    weights_quantized = false;
+    fp8_weights_ready = false;
+    alpha_ready       = false;
+    refresh_runtime_flags();
 
     printf("=== Jarvis-Q1.58-500M Engine Init ===\n");
     printf("  L=%d C=%d H=%d D=%d E=%d K=%d hi=%d\n",
@@ -201,8 +227,15 @@ void JarvisEngine::init(const JarvisConfig& config, int device) {
     CUDA_CHECK(cudaMalloc(&rope_cos, rope_sz));
     CUDA_CHECK(cudaMalloc(&rope_sin, rope_sz));
 
-    // Quantization scratch alpha [1] FP32
-    CUDA_CHECK(cudaMalloc(&quant_alpha, sizeof(float)));
+    // Per-matrix ternary AbsMean alphas [L, 4] FP32
+    CUDA_CHECK(cudaMalloc(&quant_alpha, (size_t)4 * cfg.n_layers * sizeof(float)));
+
+    // Pinned host mirror for sparse expert counts [accum_steps, L, E]
+    CUDA_CHECK(cudaHostAlloc(&sparse_counts_pinned,
+                             (size_t)cfg.accum_steps * cfg.n_layers * cfg.n_experts * sizeof(int),
+                             cudaHostAllocDefault));
+    memset(sparse_counts_pinned, 0,
+           (size_t)cfg.accum_steps * cfg.n_layers * cfg.n_experts * sizeof(int));
 
     // Build RoPE tables
     launch_build_rope_tables(rope_cos, rope_sin,
@@ -228,17 +261,25 @@ void JarvisEngine::quantize_all_weights() {
     const int C  = cfg.d_model;
     const int E  = cfg.n_experts;
     const int hi = cfg.expert_hidden;
+    float* fp8_amax = get_cublaslt().f8_stat;
+    const bool skip_abs = (!opt_paper_fid) && alpha_ready;
     for (int l = 0; l < L; ++l) {
-        quantize_weight(params.qkv_fp32[l],    quant_alpha, params.qkv_w[l],   3*C*C,   s);
-        quantize_weight(params.out_fp32[l],    quant_alpha, params.out_w[l],   C*C,     s);
-        quantize_weight(params.exp_w1_fp32[l], quant_alpha, params.expert_w1[l], E*hi*C, s);
-        quantize_weight(params.exp_w2_fp32[l], quant_alpha, params.expert_w2[l], E*C*hi, s);
-        // Fill FP8 caches: amax scratch reuses quant_alpha (sequential, same stream)
-        quant_fp8_device(params.qkv_w[l],    ws.qkv_q8[l], 3*C, C,   false, 0, quant_alpha, ws.qkv_inv[l], s);
-        quant_fp8_device(params.out_w[l],    ws.out_q8[l], C,   C,   false, 0, quant_alpha, ws.out_inv[l], s);
-        quant_fp8_device(params.expert_w1[l], ws.w1_q8[l], E*hi, C,  false, 0, quant_alpha, ws.w1_inv[l],  s);
-        quant_fp8_device(params.expert_w2[l], ws.w2_q8[l], E*C, hi,  false, 0, quant_alpha, ws.w2_inv[l],  s);
+        float* a_l = quant_alpha + (size_t)l * 4;
+        quantize_weight(params.qkv_fp32[l],    a_l + 0, params.qkv_w[l],
+                        opt_fp8_fwd ? ws.qkv_q8[l] : nullptr, opt_fp8_fwd ? ws.qkv_inv[l] : nullptr,
+                        3*C*C,  opt_paper_fid, skip_abs, fp8_amax, s);
+        quantize_weight(params.out_fp32[l],    a_l + 1, params.out_w[l],
+                        opt_fp8_fwd ? ws.out_q8[l] : nullptr, opt_fp8_fwd ? ws.out_inv[l] : nullptr,
+                        C*C,    opt_paper_fid, skip_abs, fp8_amax, s);
+        quantize_weight(params.exp_w1_fp32[l], a_l + 2, params.expert_w1[l],
+                        opt_fp8_fwd ? ws.w1_q8[l]  : nullptr, opt_fp8_fwd ? ws.w1_inv[l]  : nullptr,
+                        E*hi*C, opt_paper_fid, skip_abs, fp8_amax, s);
+        quantize_weight(params.exp_w2_fp32[l], a_l + 3, params.expert_w2[l],
+                        opt_fp8_fwd ? ws.w2_q8[l]  : nullptr, opt_fp8_fwd ? ws.w2_inv[l]  : nullptr,
+                        E*C*hi, opt_paper_fid, skip_abs, fp8_amax, s);
     }
+    weights_quantized = true;
+    fp8_weights_ready = opt_fp8_fwd;
 }
 
 // ===========================================================================
@@ -479,67 +520,126 @@ void JarvisEngine::backward_microstep(int ustep, float grad_scale) {
 //   norm2_out, router_*, layer_h1 (post-GELU), stash_h1 (pre-GELU),
 //   expert_out (y), moe_out (m).
 // ===========================================================================
-static void layer_core(JarvisEngine& E, int l, const bf16* xin) {
+static void layer_core(JarvisEngine& E, int l, const bf16* xin, bool is_fwd, int ustep) {
     auto& ws = E.ws; auto& P = E.params; const auto& cfg = E.cfg;
     auto& lt = get_cublaslt();
     cudaStream_t s = get_runtime().get_stream();
     const int NT = cfg.NT(), C = cfg.d_model, H = cfg.n_heads, D = cfg.head_dim;
     const int Ee = cfg.n_experts, hi = cfg.expert_hidden, B = cfg.batch_size, T = cfg.seq_len;
     bf16* x2 = ws.layer_x2;
+    bf16* stash_dst = is_fwd ? (ws.stash_x + (size_t)l * NT * C) : nullptr;
 
-    // FP8 forward using pre-quantized weight cache (only activation is quantized per call)
-    launch_rmsnorm_fwd(xin, P.norm1_w[l], ws.norm1_out, nullptr, NT, C, s);
-    lt.gemm_fp8_cached(NT, 3*C, C, ws.norm1_out, P.qkv_w[l], ws.qkv_q8[l], ws.qkv_inv[l], ws.qkv_out, s);
-    launch_attn_fwd2(ws.qkv_out, P.gamma_raw[l], E.rope_cos, E.rope_sin, ws.attn_out, ws.q_buf, ws.k_buf, B, H, T, D, C, s);
-    lt.gemm_fp8_cached(NT, C, C, ws.attn_out, P.out_w[l], ws.out_q8[l], ws.out_inv[l], ws.layer_x2, s);
+    // FP8 forward when JARVIS_FP8=1 using pre-quantized weight cache
+    const bool cache_bwd_x = (!is_fwd) && lt.fp8_fwd && lt.fp8_bwd && (NT >= 64) && ((NT % 16) == 0);
+    launch_rmsnorm_fwd(xin, P.norm1_w[l], ws.norm1_out, stash_dst, NT, C, s);
+    if (cache_bwd_x) {
+        lt.gemm_fp8_cached_dual(NT, 3*C, C, ws.norm1_out, P.qkv_w[l], ws.qkv_q8[l], ws.qkv_inv[l],
+                                ws.qkv_out, ws.act_norm1_q8_T, ws.act_inv + 0, s);
+    } else {
+        lt.gemm_fp8_cached(NT, 3*C, C, ws.norm1_out, P.qkv_w[l], ws.qkv_q8[l], ws.qkv_inv[l], ws.qkv_out, s);
+    }
+    launch_attn_fwd2(ws.qkv_out, P.gamma_raw[l], E.rope_cos, E.rope_sin, ws.attn_out, ws.q_buf, ws.k_buf, B, H, T, D, C, s, ws.d_h1, ws.d_h1_elems);
+    if (cache_bwd_x) {
+        lt.gemm_fp8_cached_dual(NT, C, C, ws.attn_out, P.out_w[l], ws.out_q8[l], ws.out_inv[l],
+                                ws.layer_x2, ws.act_attn_q8_T, ws.act_inv + 4, s);
+    } else {
+        lt.gemm_fp8_cached(NT, C, C, ws.attn_out, P.out_w[l], ws.out_q8[l], ws.out_inv[l], ws.layer_x2, s);
+    }
     launch_add_residual(xin, ws.layer_x2, x2, NT * C, s);
     launch_rmsnorm_fwd(x2, P.norm2_w[l], ws.norm2_out, nullptr, NT, C, s);
 
-    lt.router_fwd(ws.norm2_out, P.router_w[l], ws.router_logits, NT, C, Ee, s);
     const float* bias_l = ws.expert_biases ? (ws.expert_biases + (size_t)l * Ee) : nullptr;
-    if (sparse_moe_enabled()) {
-        CUDA_CHECK(cudaMemsetAsync(ws.expert_counts, 0, (size_t)Ee * sizeof(int), s));
-        launch_top2_gating_count(ws.router_logits, ws.router_probs, ws.topk_idx,
-                                 ws.topk_gates, ws.expert_counts, NT, Ee,
-                                 router_noise_std(), ws.adam_step, l, bias_l, s);
-        launch_expert_offsets(ws.expert_counts, ws.expert_offsets, Ee, s);
-        const std::vector<int> counts = read_expert_counts(ws, Ee, s);
-        launch_sparse_dispatch(ws.norm2_out, ws.topk_idx, ws.dispatch_x, ws.route_pos,
-                               ws.route_write, ws.expert_offsets, NT, cfg.top_k, Ee, C, s);
+    if (E.opt_sparse_moe) {
+        const int slot = ustep * cfg.n_layers + l;
+        const bool has_cache = (ws.topk_idx_cache != nullptr);
+        float* rp    = has_cache ? (ws.route_probs_cache + (size_t)slot * NT * Ee) : ws.router_probs;
+        int*   ti    = has_cache ? (ws.topk_idx_cache + (size_t)slot * NT * cfg.top_k) : ws.topk_idx;
+        float* tg    = has_cache ? (ws.topk_gates_cache + (size_t)slot * NT * cfg.top_k) : ws.topk_gates;
+        int*   rpos  = has_cache ? (ws.route_pos_cache + (size_t)slot * NT * cfg.top_k) : ws.route_pos;
+        int*   cnt_d = has_cache ? (ws.expert_counts_cache + (size_t)slot * Ee) : ws.expert_counts;
+        int*   off_d = has_cache ? (ws.expert_offsets_cache + (size_t)slot * (Ee + 1)) : ws.expert_offsets;
+        int*   hcnt  = E.sparse_counts_pinned + (size_t)slot * Ee;
+
+        if (is_fwd || !has_cache) {
+            lt.router_fwd(ws.norm2_out, P.router_w[l], ws.router_logits, NT, C, Ee, s);
+            CUDA_CHECK(cudaMemsetAsync(cnt_d, 0, (size_t)Ee * sizeof(int), s));
+            launch_top2_gating_count(ws.router_logits, rp, ti, tg, cnt_d, NT, Ee,
+                                     E.opt_router_noise, ws.adam_step, l, bias_l, s);
+            launch_expert_offsets(cnt_d, off_d, Ee, s);
+            if (is_fwd) read_expert_counts(cnt_d, hcnt, Ee, s);
+            launch_sparse_dispatch(ws.norm2_out, ti, ws.dispatch_x, rpos,
+                                   ws.route_write, off_d, NT, cfg.top_k, Ee, C, s);
+        } else {
+            launch_sparse_dispatch_cached(ws.norm2_out, ti, rpos, ws.dispatch_x,
+                                          off_d, NT, cfg.top_k, C, s);
+        }
+        launch_zero_expert_tails(ws.dispatch_x, cnt_d, off_d, Ee, C, s);
         int offset = 0;
         for (int e = 0; e < Ee; ++e) {
-            const int rows = counts[e];
+            const int rows = hcnt[e];
+            const int rows_pad = (rows + 15) & ~15;
             if (rows > 0) {
                 bf16* h1 = ws.layer_h1 + (size_t)offset * hi;
                 bf16* pre = ws.stash_h1 + (size_t)offset * hi;
                 bf16* x = ws.dispatch_x + (size_t)offset * C;
-                lt.gemm_fp8_cached(rows, hi, C, x,
-                    P.expert_w1[l] + (size_t)e * hi * C,
-                    ws.w1_q8[l] + (size_t)e * hi * C, ws.w1_inv[l], h1, s);
-                if (use_relu2()) {
-                    launch_relu2_fwd_stash(h1, pre, h1, rows * hi, s);
+                const bool cache_exp = (!is_fwd) && lt.fp8_fwd && lt.fp8_bwd && (rows_pad >= 64);
+                if (cache_exp) {
+                    lt.gemm_fp8_cached_dual(rows_pad, hi, C, x,
+                        P.expert_w1[l] + (size_t)e * hi * C,
+                        ws.w1_q8[l] + (size_t)e * hi * C, ws.w1_inv[l], h1,
+                        ws.act_exp_q8_T + (size_t)offset * C, ws.act_inv + (2 + e) * 4, s);
                 } else {
-                    launch_gelu_fwd_stash(h1, pre, h1, rows * hi, s);
+                    lt.gemm_fp8_cached(rows_pad, hi, C, x,
+                        P.expert_w1[l] + (size_t)e * hi * C,
+                        ws.w1_q8[l] + (size_t)e * hi * C, ws.w1_inv[l], h1, s);
                 }
-                lt.gemm_fp8_cached(rows, C, hi, h1,
-                    P.expert_w2[l] + (size_t)e * C * hi,
-                    ws.w2_q8[l] + (size_t)e * C * hi, ws.w2_inv[l],
-                    ws.expert_out + (size_t)offset * C, s);
+                if (E.opt_relu2) {
+                    launch_relu2_fwd_stash(h1, pre, h1, rows_pad * hi, s);
+                } else {
+                    launch_gelu_fwd_stash(h1, pre, h1, rows_pad * hi, s);
+                }
+                if (cache_exp) {
+                    lt.gemm_fp8_cached_dual(rows_pad, C, hi, h1,
+                        P.expert_w2[l] + (size_t)e * C * hi,
+                        ws.w2_q8[l] + (size_t)e * C * hi, ws.w2_inv[l],
+                        ws.expert_out + (size_t)offset * C,
+                        ws.act_h1_q8_T + (size_t)offset * hi, ws.act_inv + (2 + Ee + e) * 4, s);
+                } else {
+                    lt.gemm_fp8_cached(rows_pad, C, hi, h1,
+                        P.expert_w2[l] + (size_t)e * C * hi,
+                        ws.w2_q8[l] + (size_t)e * C * hi, ws.w2_inv[l],
+                        ws.expert_out + (size_t)offset * C, s);
+                }
             }
-            offset += rows;
+            offset += rows_pad;
         }
-        launch_sparse_combine_fwd(ws.expert_out, nullptr, ws.topk_idx, ws.route_pos,
-                                  ws.expert_offsets, ws.topk_gates, ws.moe_out,
+        launch_sparse_combine_fwd(ws.expert_out, nullptr, ti, rpos,
+                                  off_d, tg, ws.moe_out,
                                   NT, cfg.top_k, C, s);
     } else {
+        lt.router_fwd(ws.norm2_out, P.router_w[l], ws.router_logits, NT, C, Ee, s);
         launch_top2_gating(ws.router_logits, ws.router_probs, ws.topk_idx,
-                           ws.topk_gates, NT, Ee, router_noise_std(), ws.adam_step, l, bias_l, s);
+                           ws.topk_gates, NT, Ee, E.opt_router_noise, ws.adam_step, l, bias_l, s);
+        const bool preq_norm2 = lt.fp8_fwd && (NT >= 64) && ((NT % 16) == 0);
+        if (preq_norm2) {
+            lt.quant_fp8_act(NT, C, ws.norm2_out, lt.w8,
+                             (!is_fwd && lt.fp8_bwd) ? ws.act_exp_q8_T : nullptr,
+                             ws.act_inv + 2 * 4, s);
+        }
         for (int e = 0; e < Ee; ++e) {
-            lt.gemm_fp8_cached(NT, hi, C, ws.norm2_out,
-                               P.expert_w1[l] + (size_t)e * hi * C,
-                               ws.w1_q8[l] + (size_t)e * hi * C, ws.w1_inv[l],
-                               ws.layer_h1 + (size_t)e * NT * hi, s);
-            if (use_relu2()) {
+            if (preq_norm2) {
+                lt.gemm_fp8_cached_prequant_x(NT, hi, C, ws.norm2_out,
+                                              P.expert_w1[l] + (size_t)e * hi * C,
+                                              lt.w8, ws.act_inv + 2 * 4,
+                                              ws.w1_q8[l] + (size_t)e * hi * C, ws.w1_inv[l],
+                                              ws.layer_h1 + (size_t)e * NT * hi, s);
+            } else {
+                lt.gemm_fp8_cached(NT, hi, C, ws.norm2_out,
+                                   P.expert_w1[l] + (size_t)e * hi * C,
+                                   ws.w1_q8[l] + (size_t)e * hi * C, ws.w1_inv[l],
+                                   ws.layer_h1 + (size_t)e * NT * hi, s);
+            }
+            if (E.opt_relu2) {
                 launch_relu2_fwd_stash(ws.layer_h1 + (size_t)e * NT * hi,
                                       ws.stash_h1 + (size_t)e * NT * hi,
                                       ws.layer_h1 + (size_t)e * NT * hi, NT * hi, s);
@@ -548,11 +648,21 @@ static void layer_core(JarvisEngine& E, int l, const bf16* xin) {
                                       ws.stash_h1 + (size_t)e * NT * hi,
                                       ws.layer_h1 + (size_t)e * NT * hi, NT * hi, s);
             }
-            lt.gemm_fp8_cached(NT, C, hi,
-                               ws.layer_h1 + (size_t)e * NT * hi,
-                               P.expert_w2[l] + (size_t)e * C * hi,
-                               ws.w2_q8[l] + (size_t)e * C * hi, ws.w2_inv[l],
-                               ws.expert_out + (size_t)e * NT * C, s);
+            if (cache_bwd_x) {
+                lt.gemm_fp8_cached_dual(NT, C, hi,
+                                        ws.layer_h1 + (size_t)e * NT * hi,
+                                        P.expert_w2[l] + (size_t)e * C * hi,
+                                        ws.w2_q8[l] + (size_t)e * C * hi, ws.w2_inv[l],
+                                        ws.expert_out + (size_t)e * NT * C,
+                                        ws.act_h1_q8_T + (size_t)e * NT * hi,
+                                        ws.act_inv + (2 + Ee + e) * 4, s);
+            } else {
+                lt.gemm_fp8_cached(NT, C, hi,
+                                   ws.layer_h1 + (size_t)e * NT * hi,
+                                   P.expert_w2[l] + (size_t)e * C * hi,
+                                   ws.w2_q8[l] + (size_t)e * C * hi, ws.w2_inv[l],
+                                   ws.expert_out + (size_t)e * NT * C, s);
+            }
         }
         launch_moe_combine_fwd(ws.expert_out, nullptr, ws.topk_idx, ws.topk_gates,
                                ws.moe_out, NT, C, s);
@@ -567,7 +677,7 @@ void JarvisEngine::forward_microstep(int ustep) {
     auto& rt = get_runtime();
     cudaStream_t s = rt.get_stream();
     auto& lt = get_cublaslt();
-    lt.fp8_fwd = false;  // FP8 disabled: corrupts CUDA ctx on SM120
+    lt.fp8_fwd = opt_fp8_fwd && fp8_weights_ready;
 
     const int NT = cfg.NT(), L = cfg.n_layers, C = cfg.d_model, E = cfg.n_experts;
     const int B = cfg.batch_size, T = cfg.seq_len, Vp = cfg.vocab_padded;
@@ -580,12 +690,14 @@ void JarvisEngine::forward_microstep(int ustep) {
     CUDA_CHECK(cudaMemsetAsync(ws.l_reflect, 0, sizeof(float), s));
 
     for (int l = 0; l < L; ++l) {
-        CUDA_CHECK(cudaMemcpyAsync(ws.stash_x + (size_t)l * NT * C, ws.layer_x,
-                                   (size_t)NT * C * sizeof(bf16), cudaMemcpyDeviceToDevice, s));
-        layer_core(*this, l, ws.layer_x);
+        layer_core(*this, l, ws.layer_x, true, ustep);
 
-        if (!aux_loss_free_enabled(cfg) && cfg.balance_alpha > 0.0f) {
-            launch_accumulate_load_balance_loss(ws.router_probs, ws.topk_idx, ws.l_balance,
+        if (!opt_aux_free && cfg.balance_alpha > 0.0f) {
+            const float* rp_l = (opt_sparse_moe && ws.route_probs_cache)
+                ? (ws.route_probs_cache + (size_t)(ustep * L + l) * NT * E) : ws.router_probs;
+            const int* ti_l = (opt_sparse_moe && ws.topk_idx_cache)
+                ? (ws.topk_idx_cache + (size_t)(ustep * L + l) * NT * cfg.top_k) : ws.topk_idx;
+            launch_accumulate_load_balance_loss(rp_l, ti_l, ws.l_balance,
                                                 cfg.balance_alpha / cfg.accum_steps, NT, E, s);
         }
         if (l == L - 1) {
@@ -601,6 +713,7 @@ void JarvisEngine::forward_microstep(int ustep) {
         launch_add_residual(ws.layer_x2, ws.layer_x, ws.layer_x, NT * C, s);
     }
 
+    lt.fp8_fwd = false;
     launch_rmsnorm_fwd(ws.layer_x, params.final_norm_w, ws.layer_x2, nullptr, NT, C, s);
     lt.lm_head(ws.layer_x2, params.tok_emb, ws.logits, NT, C, Vp, s);
     const unsigned char* target_mask = ws.use_target_mask
@@ -617,8 +730,8 @@ void JarvisEngine::backward_microstep(int ustep, float /*grad_scale*/) {
     auto& rt = get_runtime();
     cudaStream_t s = rt.get_stream();
     auto& lt = get_cublaslt();
-    lt.fp8_fwd = false;
-    lt.fp8_bwd = false;  // FP8 bwd also poisons CUDA ctx on SM120 (cublasLtMatmul status=14)
+    lt.fp8_fwd = opt_fp8_fwd && fp8_weights_ready;
+    lt.fp8_bwd = opt_fp8_bwd;
 
     const int NT = cfg.NT(), L = cfg.n_layers, C = cfg.d_model, E = cfg.n_experts;
     const int hi = cfg.expert_hidden, Vp = cfg.vocab_padded;
@@ -637,7 +750,7 @@ void JarvisEngine::backward_microstep(int ustep, float /*grad_scale*/) {
     // --- layers, reversed ---
     for (int l = L - 1; l >= 0; --l) {
         const bf16* xin = ws.stash_x + (size_t)l * NT * C;
-        layer_core(*this, l, xin);          // recompute activations of layer l
+        layer_core(*this, l, xin, false, ustep);          // recompute activations of layer l
         const bf16* x2 = ws.layer_x2;
 
         // LSF backward (alpha treated as constant)
@@ -657,64 +770,83 @@ void JarvisEngine::backward_microstep(int ustep, float /*grad_scale*/) {
         // ws.d_moe = dm = grad wrt m (and, via the residual, wrt x2)
 
         // MoE combine backward -> per-expert dy, gate grads -> router logit grads
-        if (sparse_moe_enabled()) {
-            launch_sparse_combine_bwd(ws.d_moe, ws.expert_out, ws.topk_idx,
-                ws.route_pos, ws.expert_offsets, ws.topk_gates,
+        if (opt_sparse_moe) {
+            const int slot = ustep * L + l;
+            const bool has_cache = (ws.topk_idx_cache != nullptr);
+            const float* rp    = has_cache ? (ws.route_probs_cache + (size_t)slot * NT * E) : ws.router_probs;
+            const int*   ti    = has_cache ? (ws.topk_idx_cache + (size_t)slot * NT * cfg.top_k) : ws.topk_idx;
+            const float* tg    = has_cache ? (ws.topk_gates_cache + (size_t)slot * NT * cfg.top_k) : ws.topk_gates;
+            const int*   rpos  = has_cache ? (ws.route_pos_cache + (size_t)slot * NT * cfg.top_k) : ws.route_pos;
+            const int*   cnt_d = has_cache ? (ws.expert_counts_cache + (size_t)slot * E) : ws.expert_counts;
+            const int*   off_d = has_cache ? (ws.expert_offsets_cache + (size_t)slot * (E + 1)) : ws.expert_offsets;
+            const int*   counts = sparse_counts_pinned + (size_t)slot * E;
+
+            launch_sparse_combine_bwd(ws.d_moe, ws.expert_out, ti,
+                rpos, off_d, tg,
                 ws.d_dispatch, ws.dg, NT, cfg.top_k, C, s);
-            launch_router_bwd2(ws.router_probs, ws.topk_idx, ws.dg, ws.d_rlogits, NT, s);
-            if (!aux_loss_free_enabled(cfg) && cfg.balance_alpha > 0.0f) {
-                launch_load_balance_grad(ws.router_probs, ws.topk_idx, ws.d_rlogits,
+            launch_zero_expert_tails(ws.d_dispatch, cnt_d, off_d, E, C, s);
+            launch_router_bwd2(rp, ti, ws.dg, ws.d_rlogits, NT, s);
+            if (!opt_aux_free && cfg.balance_alpha > 0.0f) {
+                launch_load_balance_grad(rp, ti, ws.d_rlogits,
                                          cfg.balance_alpha / cfg.accum_steps, NT, E, s);
             }
-            const std::vector<int> counts = read_expert_counts(ws, E, s);
             CUDA_CHECK(cudaMemsetAsync(ws.d_norm2, 0, (size_t)NT * C * sizeof(bf16), s));
             int offset = 0;
             for (int e = 0; e < E; ++e) {
                 const int rows = counts[e];
+                const int rows_pad = (rows + 15) & ~15;
                 if (rows > 0) {
                     const bf16* dy_e = ws.d_dispatch + (size_t)offset * C;
                     bf16* dh_e = ws.d_h1 + (size_t)offset * hi;
                     const bf16* h1 = ws.layer_h1 + (size_t)offset * hi;
                     const bf16* h1_pre = ws.stash_h1 + (size_t)offset * hi;
-                    lt.generic_bwd_dw(dy_e, h1, ws.d_exp_w2[l] + (size_t)e * C * hi,
-                                      C, hi, rows, beta, s);
-                    GemmDesc d1 = {rows, hi, C};
-                    lt.gemm_nn(d1, dy_e, params.expert_w2[l] + (size_t)e * C * hi,
-                               dh_e, 1.0f, 0.0f, s);
-                    if (use_relu2()) {
-                        launch_relu2_bwd(h1_pre, dh_e, dh_e, rows * hi, s);
+                    lt.bwd_proj_fp8_cached(
+                        rows_pad, C, hi, dy_e,
+                        h1, ws.act_h1_q8_T + (size_t)offset * hi, ws.act_inv + (2 + E + e) * 4,
+                        params.expert_w2[l] + (size_t)e * C * hi,
+                        ws.w2_q8[l] + (size_t)e * C * hi, ws.w2_inv[l],
+                        ws.d_exp_w2[l] + (size_t)e * C * hi, dh_e, beta, 0.0f, false, s);
+                    if (opt_relu2) {
+                        launch_relu2_bwd(h1_pre, dh_e, dh_e, rows_pad * hi, s);
                     } else {
-                        launch_gelu_bwd(h1_pre, dh_e, dh_e, rows * hi, s);
+                        launch_gelu_bwd(h1_pre, dh_e, dh_e, rows_pad * hi, s);
                     }
                     const bf16* x_e = ws.dispatch_x + (size_t)offset * C;
-                    lt.generic_bwd_dw(dh_e, x_e,
-                                      ws.d_exp_w1[l] + (size_t)e * hi * C,
-                                      hi, C, rows, beta, s);
-                    GemmDesc d2 = {rows, C, hi};
-                    lt.gemm_nn(d2, dh_e, params.expert_w1[l] + (size_t)e * hi * C,
-                               ws.d_dispatch + (size_t)offset * C, 1.0f, 0.0f, s);
+                    lt.bwd_proj_fp8_cached(
+                        rows_pad, hi, C, dh_e,
+                        x_e, ws.act_exp_q8_T + (size_t)offset * C, ws.act_inv + (2 + e) * 4,
+                        params.expert_w1[l] + (size_t)e * hi * C,
+                        ws.w1_q8[l] + (size_t)e * hi * C, ws.w1_inv[l],
+                        ws.d_exp_w1[l] + (size_t)e * hi * C,
+                        ws.d_dispatch + (size_t)offset * C, beta, 0.0f, false, s);
+                } else if (ustep == 0) {
+                    CUDA_CHECK(cudaMemsetAsync(ws.d_exp_w2[l] + (size_t)e * C * hi, 0, (size_t)C * hi * sizeof(bf16), s));
+                    CUDA_CHECK(cudaMemsetAsync(ws.d_exp_w1[l] + (size_t)e * hi * C, 0, (size_t)hi * C * sizeof(bf16), s));
                 }
-                offset += rows;
+                offset += rows_pad;
             }
-            launch_sparse_input_grad_combine(ws.d_dispatch, ws.topk_idx, ws.route_pos,
-                ws.expert_offsets, ws.d_norm2, NT, cfg.top_k, C, s);
+            launch_sparse_input_grad_combine(ws.d_dispatch, ti, rpos,
+                off_d, ws.d_norm2, NT, cfg.top_k, C, s);
         } else {
             launch_moe_combine_bwd(ws.d_moe, ws.expert_out, ws.topk_idx, ws.topk_gates,
                                    ws.d_dispatch, ws.dg, NT, C, E, s);
             launch_router_bwd2(ws.router_probs, ws.topk_idx, ws.dg, ws.d_rlogits, NT, s);
-            if (!aux_loss_free_enabled(cfg) && cfg.balance_alpha > 0.0f) {
+            if (!opt_aux_free && cfg.balance_alpha > 0.0f) {
                 launch_load_balance_grad(ws.router_probs, ws.topk_idx, ws.d_rlogits,
                                          cfg.balance_alpha / cfg.accum_steps, NT, E, s);
             }
 
             for (int e = 0; e < E; ++e) {
                 const bf16* dy_e = ws.d_dispatch + (size_t)e * NT * C;
-                lt.generic_bwd_dw(dy_e, ws.layer_h1 + (size_t)e * NT * hi,
-                                  ws.d_exp_w2[l] + (size_t)e * C * hi, C, hi, NT, beta, s);
-                GemmDesc d1 = {NT, hi, C};
-                lt.gemm_nn(d1, dy_e, params.expert_w2[l] + (size_t)e * C * hi,
-                           ws.d_h1 + (size_t)e * NT * hi, 1.0f, 0.0f, s);
-                if (use_relu2()) {
+                lt.bwd_proj_fp8_cached(
+                    NT, C, hi, dy_e,
+                    ws.layer_h1 + (size_t)e * NT * hi,
+                    ws.act_h1_q8_T + (size_t)e * NT * hi, ws.act_inv + (2 + E + e) * 4,
+                    params.expert_w2[l] + (size_t)e * C * hi,
+                    ws.w2_q8[l] + (size_t)e * C * hi, ws.w2_inv[l],
+                    ws.d_exp_w2[l] + (size_t)e * C * hi,
+                    ws.d_h1 + (size_t)e * NT * hi, beta, 0.0f, false, s);
+                if (opt_relu2) {
                     launch_relu2_bwd(ws.stash_h1 + (size_t)e * NT * hi,
                                     ws.d_h1 + (size_t)e * NT * hi,
                                     ws.d_h1 + (size_t)e * NT * hi, NT * hi, s);
@@ -724,11 +856,13 @@ void JarvisEngine::backward_microstep(int ustep, float /*grad_scale*/) {
                                     ws.d_h1 + (size_t)e * NT * hi, NT * hi, s);
                 }
                 const bf16* dh_e = ws.d_h1 + (size_t)e * NT * hi;
-                lt.generic_bwd_dw(dh_e, ws.norm2_out, ws.d_exp_w1[l] + (size_t)e * hi * C,
-                                  hi, C, NT, beta, s);
-                GemmDesc d2 = {NT, C, hi};
-                lt.gemm_nn(d2, dh_e, params.expert_w1[l] + (size_t)e * hi * C,
-                           ws.d_norm2, 1.0f, (e == 0) ? 0.0f : 1.0f, s);
+                lt.bwd_proj_fp8_cached(
+                    NT, hi, C, dh_e,
+                    ws.norm2_out, ws.act_exp_q8_T, ws.act_inv + 2 * 4,
+                    params.expert_w1[l] + (size_t)e * hi * C,
+                    ws.w1_q8[l] + (size_t)e * hi * C, ws.w1_inv[l],
+                    ws.d_exp_w1[l] + (size_t)e * hi * C,
+                    ws.d_norm2, beta, (e == 0) ? 0.0f : 1.0f, false, s);
             }
         }
         // Router weight grad and its contribution to dn2
@@ -746,35 +880,38 @@ void JarvisEngine::backward_microstep(int ustep, float /*grad_scale*/) {
         launch_rmsnorm_bwd(x2, params.norm2_w[l], ws.d_norm2, ws.d_x, ws.d_moe, nullptr, NT, C, s);
 
         // out projection
-        lt.generic_bwd_dw(ws.d_moe, ws.attn_out, ws.d_out_w[l], C, C, NT, beta, s);
-        lt.out_bwd_dx(ws.d_moe, params.out_w[l], ws.d_attn_out, NT, C, s);
+        lt.bwd_proj_fp8_cached(
+            NT, C, C, ws.d_moe,
+            ws.attn_out, ws.act_attn_q8_T, ws.act_inv + 4,
+            params.out_w[l], ws.out_q8[l], ws.out_inv[l],
+            ws.d_out_w[l], ws.d_attn_out, beta, 0.0f, false, s);
 
         // attention
         launch_attn_bwd2(ws.qkv_out, params.gamma_raw[l], rope_cos, rope_sin,
-                         ws.d_attn_out, ws.d_qkv, ws.q_buf, ws.k_buf, B, H, T, D, C, s);
+                         ws.d_attn_out, ws.d_qkv, ws.q_buf, ws.k_buf, B, H, T, D, C, s, ws.d_h1, ws.d_h1_elems);
 
         // qkv projection
-        lt.generic_bwd_dw(ws.d_qkv, ws.norm1_out, ws.d_qkv_w[l], 3 * C, C, NT, beta, s);
-        lt.qkv_bwd_dx(ws.d_qkv, params.qkv_w[l], ws.d_norm1, NT, C, s);
+        lt.bwd_proj_fp8_cached(
+            NT, 3 * C, C, ws.d_qkv,
+            ws.norm1_out, ws.act_norm1_q8_T, ws.act_inv + 0,
+            params.qkv_w[l], ws.qkv_q8[l], ws.qkv_inv[l],
+            ws.d_qkv_w[l], ws.d_norm1, beta, 0.0f, false, s);
 
         // norm1 backward (+ residual grad) -> d_x for the previous layer
         launch_rmsnorm_bwd(xin, params.norm1_w[l], ws.d_norm1, ws.d_moe, ws.d_x, nullptr, NT, C, s);
 
         if (ustep == cfg.accum_steps - 1) {
-            // Apply the Q1.58 STE gate after all microbatch gradients are accumulated,
-            // before clipping so masked coordinates do not affect the global norm.
-            mask_ternary_gradient(params.qkv_fp32[l], quant_alpha, ws.d_qkv_w[l], 3 * C * C, s);
-            mask_ternary_gradient(params.out_fp32[l], quant_alpha, ws.d_out_w[l], C * C, s);
-            mask_ternary_gradient(params.exp_w1_fp32[l], quant_alpha, ws.d_exp_w1[l], E * hi * C, s);
-            mask_ternary_gradient(params.exp_w2_fp32[l], quant_alpha, ws.d_exp_w2[l], E * C * hi, s);
+            const float* a_l = quant_alpha + (size_t)l * 4;
+            mask_and_norm_ternary_gradient(params.qkv_fp32[l],    a_l + 0, ws.d_qkv_w[l],  ws.grad_norm_sq, 3 * C * C,  opt_paper_fid, s);
+            mask_and_norm_ternary_gradient(params.out_fp32[l],    a_l + 1, ws.d_out_w[l],  ws.grad_norm_sq, C * C,      opt_paper_fid, s);
+            mask_and_norm_ternary_gradient(params.exp_w1_fp32[l], a_l + 2, ws.d_exp_w1[l], ws.grad_norm_sq, E * hi * C, opt_paper_fid, s);
+            mask_and_norm_ternary_gradient(params.exp_w2_fp32[l], a_l + 3, ws.d_exp_w2[l], ws.grad_norm_sq, E * C * hi, opt_paper_fid, s);
 
-            launch_grad_norm_sq(ws.d_qkv_w[l],   ws.grad_norm_sq, 3 * C * C,  s);
-            launch_grad_norm_sq(ws.d_out_w[l],   ws.grad_norm_sq, C * C,      s);
-            launch_grad_norm_sq(ws.d_exp_w1[l],  ws.grad_norm_sq, E * hi * C, s);
-            launch_grad_norm_sq(ws.d_exp_w2[l],  ws.grad_norm_sq, E * C * hi, s);
-            launch_grad_norm_sq(ws.d_router_w[l], ws.grad_norm_sq, C * E,     s);
+            launch_grad_norm_sq(ws.d_router_w[l], ws.grad_norm_sq, C * E, s);
         }
     }
+    lt.fp8_fwd = false;
+    lt.fp8_bwd = false;
 
     // Embedding lookup gradient
     launch_emb_bwd2(tok_ids, ws.d_x, ws.d_tok_emb, NT, C, s);
@@ -809,31 +946,35 @@ void JarvisEngine::optimizer_step() {
                        cfg.vocab_padded * cfg.d_model, s);
 
     const int L = cfg.n_layers, C = cfg.d_model, E = cfg.n_experts, hi = cfg.expert_hidden;
+    if (!opt_paper_fid) {
+        CUDA_CHECK(cudaMemsetAsync(quant_alpha, 0, (size_t)4 * L * sizeof(float), s));
+    }
 
     for (int l = 0; l < L; ++l) {
+        float* a_l = opt_paper_fid ? nullptr : (quant_alpha + (size_t)l * 4);
         launch_adamw_fused(params.qkv_fp32[l], params.qkv_w[l],
                            params.qkv_m[l], params.qkv_v[l],
                            ws.d_qkv_w[l],
                            lr, b1, b2, eps, wd,
-                            ws.d_bc1, ws.d_bc2, ws.d_clip_coef, ws.d_lr, 3*C*C, s);
+                            ws.d_bc1, ws.d_bc2, ws.d_clip_coef, ws.d_lr, 3*C*C, s, a_l ? (a_l + 0) : nullptr);
 
         launch_adamw_fused(params.out_fp32[l], params.out_w[l],
                            params.out_m[l], params.out_v[l],
                            ws.d_out_w[l],
                            lr, b1, b2, eps, wd,
-                            ws.d_bc1, ws.d_bc2, ws.d_clip_coef, ws.d_lr, C*C, s);
+                            ws.d_bc1, ws.d_bc2, ws.d_clip_coef, ws.d_lr, C*C, s, a_l ? (a_l + 1) : nullptr);
 
         launch_adamw_fused(params.exp_w1_fp32[l], params.expert_w1[l],
                            params.exp_w1_m[l], params.exp_w1_v[l],
                            ws.d_exp_w1[l],
                            lr, b1, b2, eps, wd,
-                            ws.d_bc1, ws.d_bc2, ws.d_clip_coef, ws.d_lr, E*hi*C, s);
+                            ws.d_bc1, ws.d_bc2, ws.d_clip_coef, ws.d_lr, E*hi*C, s, a_l ? (a_l + 2) : nullptr);
 
         launch_adamw_fused(params.exp_w2_fp32[l], params.expert_w2[l],
                            params.exp_w2_m[l], params.exp_w2_v[l],
                            ws.d_exp_w2[l],
                            lr, b1, b2, eps, wd,
-                            ws.d_bc1, ws.d_bc2, ws.d_clip_coef, ws.d_lr, E*C*hi, s);
+                            ws.d_bc1, ws.d_bc2, ws.d_clip_coef, ws.d_lr, E*C*hi, s, a_l ? (a_l + 3) : nullptr);
 
         launch_adamw_fused(params.router_fp32[l], params.router_w[l],
                            params.router_m[l], params.router_v[l],
@@ -847,13 +988,17 @@ void JarvisEngine::optimizer_step() {
                        ws.d_final_norm,
                        lr, b1, b2, eps, 0.0f,
                         ws.d_bc1, ws.d_bc2, ws.d_clip_coef, ws.d_lr, C, s);
+    alpha_ready = !opt_paper_fid;
 
     // DeepSeek-V3 Auxiliary-Loss-Free dynamic router bias update
-    if (aux_loss_free_enabled(cfg) && ws.expert_biases) {
+    if (opt_aux_free && ws.expert_biases) {
         for (int l = 0; l < L; ++l) {
+            const int* cnt_l = (opt_sparse_moe && ws.expert_counts_cache)
+                ? (ws.expert_counts_cache + ((size_t)(cfg.accum_steps - 1) * L + l) * E)
+                : ws.expert_counts;
             launch_update_expert_biases(
                 ws.expert_biases + (size_t)l * E,
-                ws.expert_counts,
+                cnt_l,
                 cfg.NT(), cfg.top_k, E, 0.005f, s);
         }
     }
@@ -864,23 +1009,23 @@ void JarvisEngine::optimizer_step() {
 // ===========================================================================
 void JarvisEngine::warmup(int n_steps) {
     printf("[engine] Warmup (%d steps)...\n", n_steps);
+    refresh_runtime_flags();
     get_cublaslt().autotune_algorithms(cfg);
 
     auto& rt = get_runtime();
     float grad_scale = 1.0f / (float)cfg.accum_steps;
 
     for (int step = 0; step < n_steps; ++step) {
-        // Zero grad norm accumulator
         CUDA_CHECK(cudaMemsetAsync(ws.grad_norm_sq, 0, sizeof(float), rt.get_stream()));
 
-        quantize_all_weights();
+        if (!weights_quantized) quantize_all_weights();
 
         for (int us = 0; us < cfg.accum_steps; ++us) {
             forward_microstep(us);
             backward_microstep(us, grad_scale);
         }
         optimizer_step();
-        quantize_all_weights();  // re-quantize after optimizer step
+        quantize_all_weights();
 
         rt.sync();
         float loss = 0.0f;
@@ -894,11 +1039,13 @@ void JarvisEngine::warmup(int n_steps) {
 // JarvisEngine::capture_graph
 // ===========================================================================
 void JarvisEngine::capture_graph() {
-    if (sparse_moe_enabled()) {
+    refresh_runtime_flags();
+    if (opt_sparse_moe) {
         graph_captured = false;
         printf("[engine] Sparse top-2 MoE uses dynamic expert batches; CUDA Graph disabled.\n");
         return;
     }
+    if (!weights_quantized) quantize_all_weights();
     auto& rt = get_runtime();
     cudaStream_t s = rt.get_stream();
     float grad_scale = 1.0f / (float)cfg.accum_steps;
@@ -907,7 +1054,6 @@ void JarvisEngine::capture_graph() {
     rt.begin_graph_capture();
 
     CUDA_CHECK(cudaMemsetAsync(ws.grad_norm_sq, 0, sizeof(float), s));
-    quantize_all_weights();
 
     for (int us = 0; us < cfg.accum_steps; ++us) {
         forward_microstep(us);
@@ -935,6 +1081,7 @@ void JarvisEngine::replay() {
 // ===========================================================================
 float JarvisEngine::train_step(const int* token_ids, const unsigned char* target_mask,
                                int active_targets) {
+    refresh_runtime_flags();
     auto& rt = get_runtime();
     cudaStream_t s = rt.get_stream();
 
@@ -952,10 +1099,11 @@ float JarvisEngine::train_step(const int* token_ids, const unsigned char* target
         (size_t)cfg.NT() * cfg.accum_steps * sizeof(int), cudaMemcpyHostToDevice, s));
 
     if (graph_captured && !ws.use_target_mask) {
+        if (!weights_quantized) quantize_all_weights();
         rt.replay();
     } else {
         CUDA_CHECK(cudaMemsetAsync(ws.grad_norm_sq, 0, sizeof(float), s));
-        quantize_all_weights();
+        if (!weights_quantized) quantize_all_weights();
         float grad_scale = 1.0f / (float)cfg.accum_steps;
         for (int us = 0; us < cfg.accum_steps; ++us) {
             forward_microstep(us);
@@ -1004,14 +1152,17 @@ void JarvisEngine::profile_step(const int* token_ids, int n_reps,
                                  float& out_fwd_ms, float& out_bwd_ms,
                                  float& out_opt_ms)
 {
+    refresh_runtime_flags();
     auto& rt = get_runtime();
     cudaStream_t s = rt.get_stream();
     ws.use_target_mask = false;
     ws.active_target_count = 0;
 
+    if (!weights_quantized) quantize_all_weights();
+
     // Copy tokens to device if not already there
     CUDA_CHECK(cudaMemcpyAsync(ws.token_ids, token_ids,
-        (size_t)cfg.NT() * sizeof(int), cudaMemcpyHostToDevice, s));
+        (size_t)cfg.NT() * cfg.accum_steps * sizeof(int), cudaMemcpyHostToDevice, s));
 
     // Create 6 events: start_fwd, end_fwd, start_bwd, end_bwd, start_opt, end_opt
     cudaEvent_t e0, e1, e2, e3, e4, e5;
@@ -1214,6 +1365,8 @@ void JarvisEngine::load_checkpoint(const char* path) {
     CUDA_CHECK(cudaMemcpy(ws.adam_step, &step_count, sizeof(step_count), cudaMemcpyHostToDevice));
     get_runtime().sync();
     // Re-quantize after loading, then refresh BF16 copies of non-ternary params
+    alpha_ready = false;
+    fp8_weights_ready = false;
     quantize_all_weights();
     {
         cudaStream_t s = get_runtime().get_stream();
@@ -1236,9 +1389,10 @@ void JarvisEngine::destroy() {
     get_cublaslt().destroy();
     free_workspace(ws, cfg);
     free_params(params, cfg);
-    if (rope_cos)    { cudaFree(rope_cos);    rope_cos    = nullptr; }
-    if (rope_sin)    { cudaFree(rope_sin);    rope_sin    = nullptr; }
-    if (quant_alpha) { cudaFree(quant_alpha); quant_alpha = nullptr; }
+    if (rope_cos)             { cudaFree(rope_cos);             rope_cos             = nullptr; }
+    if (rope_sin)             { cudaFree(rope_sin);             rope_sin             = nullptr; }
+    if (quant_alpha)          { cudaFree(quant_alpha);          quant_alpha          = nullptr; }
+    if (sparse_counts_pinned) { cudaFreeHost(sparse_counts_pinned); sparse_counts_pinned = nullptr; }
     destroy_runtime();
     graph_captured = false;
     printf("[engine] Destroyed.\n");

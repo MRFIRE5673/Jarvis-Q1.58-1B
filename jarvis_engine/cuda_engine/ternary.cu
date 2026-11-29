@@ -24,6 +24,7 @@
 // =============================================================================
 #include "cuda_engine.h"
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cmath>
 
@@ -45,9 +46,16 @@ __global__ void abs_sum_kernel(
     int N
 ) {
     float local = 0.0f;
-    // Stride loop covers all elements
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N; i += gridDim.x * blockDim.x)
-        local += fabsf(W[i]);
+    const int n4 = N >> 2;
+    const float4* w4 = reinterpret_cast<const float4*>(W);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) {
+        float4 v = w4[i];
+        local += fabsf(v.x) + fabsf(v.y) + fabsf(v.z) + fabsf(v.w);
+    }
+    if (blockIdx.x == 0) {
+        for (int i = (n4 << 2) + threadIdx.x; i < N; i += blockDim.x)
+            local += fabsf(W[i]);
+    }
     local = warp_sum(local);
     if ((threadIdx.x & 31) == 0) atomicAdd(out, local);
 }
@@ -59,7 +67,8 @@ __global__ void div_by_N_kernel(float* val, int N) {
 void launch_ternary_abs_mean(const float* W, float* alpha, int N, cudaStream_t s) {
     cudaMemsetAsync(alpha, 0, sizeof(float), s);
     int BLOCK = 256;
-    int GRID  = min((N + BLOCK - 1) / BLOCK, 2048);
+    int n4 = max(1, (N + 3) / 4);
+    int GRID  = min((n4 + BLOCK - 1) / BLOCK, 2048);
     abs_sum_kernel<<<GRID, BLOCK, 0, s>>>(W, alpha, N);
     div_by_N_kernel<<<1, 32, 0, s>>>(alpha, N);
     CUDA_CHECK_LAST();
@@ -69,42 +78,79 @@ void launch_ternary_abs_mean(const float* W, float* alpha, int N, cudaStream_t s
 // 2. TERNARY QUANTIZE FORWARD — vec4 FP32 per thread
 //    W_q[i] = clamp(round(W[i] / (α+1e-8)), -1, 1) × α  → BF16
 // ---------------------------------------------------------------------------
+// If W_q8 != nullptr, writes E4M3 FP8 weights & *W_inv = max(|W_bf16|)/448 in the same pass.
 __global__ void ternary_quantize_kernel(
     const float* __restrict__ W_fp32,
     const float* __restrict__ alpha,
     __nv_bfloat16* __restrict__ W_bf16,
+    uint8_t*       __restrict__ W_q8,
+    float*         __restrict__ W_inv,
     int N
 ) {
-    float a = *alpha + 1e-8f;
-    float a_inv = 1.0f / a;
+    const float a_raw = *alpha;
+    const float a_inv = 1.0f / (a_raw + 1e-8f);
+    const float am_bf = fmaxf(fabsf(__bfloat162float(__float2bfloat16(a_raw))), 1e-12f);
+    const float fp8_sc = 448.0f / am_bf;
+    if (W_inv && blockIdx.x == 0 && threadIdx.x == 0) *W_inv = am_bf / 448.0f;
 
-    // vec4: process 4 FP32 per thread
-    int i4 = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
-    if (i4 + 3 < N) {
-        float4 v = *reinterpret_cast<const float4*>(W_fp32 + i4);
-        float4 q;
-        q.x = fmaxf(-1.0f, fminf(1.0f, rintf(v.x * a_inv))) * *alpha;
-        q.y = fmaxf(-1.0f, fminf(1.0f, rintf(v.y * a_inv))) * *alpha;
-        q.z = fmaxf(-1.0f, fminf(1.0f, rintf(v.z * a_inv))) * *alpha;
-        q.w = fmaxf(-1.0f, fminf(1.0f, rintf(v.w * a_inv))) * *alpha;
-        // Pack 4 BF16 into 2×bfloat162
-        __nv_bfloat162 lo = __float22bfloat162_rn(make_float2(q.x, q.y));
-        __nv_bfloat162 hi = __float22bfloat162_rn(make_float2(q.z, q.w));
-        *reinterpret_cast<__nv_bfloat162*>(W_bf16 + i4)     = lo;
-        *reinterpret_cast<__nv_bfloat162*>(W_bf16 + i4 + 2) = hi;
+    const int i8 = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    if (i8 + 7 < N) {
+        float4 v0 = *reinterpret_cast<const float4*>(W_fp32 + i8);
+        float4 v1 = *reinterpret_cast<const float4*>(W_fp32 + i8 + 4);
+        __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(
+            fmaxf(-1.0f, fminf(1.0f, rintf(v0.x * a_inv))) * a_raw,
+            fmaxf(-1.0f, fminf(1.0f, rintf(v0.y * a_inv))) * a_raw));
+        __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(
+            fmaxf(-1.0f, fminf(1.0f, rintf(v0.z * a_inv))) * a_raw,
+            fmaxf(-1.0f, fminf(1.0f, rintf(v0.w * a_inv))) * a_raw));
+        __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(
+            fmaxf(-1.0f, fminf(1.0f, rintf(v1.x * a_inv))) * a_raw,
+            fmaxf(-1.0f, fminf(1.0f, rintf(v1.y * a_inv))) * a_raw));
+        __nv_bfloat162 b3 = __float22bfloat162_rn(make_float2(
+            fmaxf(-1.0f, fminf(1.0f, rintf(v1.z * a_inv))) * a_raw,
+            fmaxf(-1.0f, fminf(1.0f, rintf(v1.w * a_inv))) * a_raw));
+
+        uint4 u;
+        __nv_bfloat162* ub = reinterpret_cast<__nv_bfloat162*>(&u);
+        ub[0] = b0; ub[1] = b1; ub[2] = b2; ub[3] = b3;
+        *reinterpret_cast<uint4*>(W_bf16 + i8) = u;
+
+        if (W_q8) {
+            float2 f0 = __bfloat1622float2(b0);
+            float2 f1 = __bfloat1622float2(b1);
+            float2 f2 = __bfloat1622float2(b2);
+            float2 f3 = __bfloat1622float2(b3);
+            uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(f0.x * fp8_sc, f0.y * fp8_sc), __NV_SATFINITE, __NV_E4M3)
+                        | ((uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(f1.x * fp8_sc, f1.y * fp8_sc), __NV_SATFINITE, __NV_E4M3) << 16);
+            uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(f2.x * fp8_sc, f2.y * fp8_sc), __NV_SATFINITE, __NV_E4M3)
+                        | ((uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(f3.x * fp8_sc, f3.y * fp8_sc), __NV_SATFINITE, __NV_E4M3) << 16);
+            *reinterpret_cast<uint2*>(W_q8 + i8) = make_uint2(lo, hi);
+        }
     } else {
-        for (int i = i4; i < N && i < i4 + 4; ++i) {
-            float q = fmaxf(-1.0f, fminf(1.0f, rintf(W_fp32[i] * a_inv))) * *alpha;
-            W_bf16[i] = __float2bfloat16(q);
+        for (int i = i8; i < N && i < i8 + 8; ++i) {
+            __nv_bfloat16 bq = __float2bfloat16(fmaxf(-1.0f, fminf(1.0f, rintf(W_fp32[i] * a_inv))) * a_raw);
+            W_bf16[i] = bq;
+            if (W_q8) W_q8[i] = (uint8_t)__nv_cvt_float_to_fp8(__bfloat162float(bq) * fp8_sc, __NV_SATFINITE, __NV_E4M3);
         }
     }
 }
 
 void launch_ternary_quantize(const float* W_fp32, const float* alpha,
                               __nv_bfloat16* W_bf16, int N, cudaStream_t s) {
+    int n8 = (N + 7) / 8;
     int BLOCK = 256;
-    int GRID  = ((N / 4) + BLOCK - 1) / BLOCK;
-    ternary_quantize_kernel<<<GRID, BLOCK, 0, s>>>(W_fp32, alpha, W_bf16, N);
+    int GRID  = (n8 + BLOCK - 1) / BLOCK;
+    ternary_quantize_kernel<<<GRID, BLOCK, 0, s>>>(W_fp32, alpha, W_bf16, nullptr, nullptr, N);
+    CUDA_CHECK_LAST();
+}
+
+void launch_ternary_quantize_fp8(const float* W_fp32, const float* alpha,
+                                  __nv_bfloat16* W_bf16, uint8_t* W_q8, float* W_inv,
+                                  int N, cudaStream_t s) {
+    int n8 = (N + 7) / 8;
+    int BLOCK = 256;
+    int GRID  = (n8 + BLOCK - 1) / BLOCK;
+    ternary_quantize_kernel<<<GRID, BLOCK, 0, s>>>(W_fp32, alpha, W_bf16, W_q8, W_inv, N);
     CUDA_CHECK_LAST();
 }
 
@@ -142,34 +188,111 @@ void launch_ternary_ste_bwd(const float* W_fp32, const float* alpha,
     CUDA_CHECK_LAST();
 }
 
-// In-place straight-through estimator mask on BF16 gradient buffer:
-// grad_W_q[i] = (|W_fp32[i]| <= 1.0) ? grad_W_q[i] : 0.0
+// In-place straight-through estimator mask on BF16 gradient buffer + optional fused grad_norm_sq.
+template <bool ComputeNorm>
 __global__ void ternary_ste_mask_kernel(
     const float*         __restrict__ W_fp32,
     const float*         __restrict__ alpha,
+    float                             fixed_thresh,
     __nv_bfloat16*       __restrict__ grad_W_q,
+    float*               __restrict__ grad_norm_sq,
     int N
 ) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= N) return;
-    if (fabsf(W_fp32[i]) > *alpha) {
-        grad_W_q[i] = __float2bfloat16(0.0f);
+    __shared__ float sh[8];
+    const float a = alpha ? *alpha : fixed_thresh;
+    float local_sq = 0.0f;
+
+    const int n8 = N >> 3;
+    const float4* w4 = reinterpret_cast<const float4*>(W_fp32);
+    uint4*        g8 = reinterpret_cast<uint4*>(grad_W_q);
+
+    for (int i8 = blockIdx.x * blockDim.x + threadIdx.x; i8 < n8; i8 += gridDim.x * blockDim.x) {
+        float4 w0 = w4[i8 * 2 + 0];
+        float4 w1 = w4[i8 * 2 + 1];
+        uint4  gu = g8[i8];
+        __nv_bfloat162* gb = reinterpret_cast<__nv_bfloat162*>(&gu);
+        float2 f0 = __bfloat1622float2(gb[0]);
+        float2 f1 = __bfloat1622float2(gb[1]);
+        float2 f2 = __bfloat1622float2(gb[2]);
+        float2 f3 = __bfloat1622float2(gb[3]);
+
+        bool k0 = fabsf(w0.x) <= a, k1 = fabsf(w0.y) <= a;
+        bool k2 = fabsf(w0.z) <= a, k3 = fabsf(w0.w) <= a;
+        bool k4 = fabsf(w1.x) <= a, k5 = fabsf(w1.y) <= a;
+        bool k6 = fabsf(w1.z) <= a, k7 = fabsf(w1.w) <= a;
+
+        if (!(k0 & k1 & k2 & k3 & k4 & k5 & k6 & k7)) {
+            if (!k0) f0.x = 0.0f;
+            if (!k1) f0.y = 0.0f;
+            if (!k2) f1.x = 0.0f;
+            if (!k3) f1.y = 0.0f;
+            if (!k4) f2.x = 0.0f;
+            if (!k5) f2.y = 0.0f;
+            if (!k6) f3.x = 0.0f;
+            if (!k7) f3.y = 0.0f;
+            gb[0] = __float22bfloat162_rn(f0);
+            gb[1] = __float22bfloat162_rn(f1);
+            gb[2] = __float22bfloat162_rn(f2);
+            gb[3] = __float22bfloat162_rn(f3);
+            g8[i8] = gu;
+        }
+        if constexpr (ComputeNorm) {
+            local_sq += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y
+                      + f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
+        }
+    }
+
+    if (blockIdx.x == 0) {
+        for (int i = (n8 << 3) + threadIdx.x; i < N; i += blockDim.x) {
+            float g = (fabsf(W_fp32[i]) <= a) ? __bfloat162float(grad_W_q[i]) : 0.0f;
+            if (fabsf(W_fp32[i]) > a) grad_W_q[i] = __float2bfloat16(0.0f);
+            if constexpr (ComputeNorm) local_sq += g * g;
+        }
+    }
+
+    if constexpr (ComputeNorm) {
+        local_sq = warp_sum(local_sq);
+        const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+        if (lane == 0) sh[warp] = local_sq;
+        __syncthreads();
+        if (warp == 0) {
+            float bsum = (lane < (int)(blockDim.x >> 5)) ? sh[lane] : 0.0f;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) bsum += __shfl_down_sync(0xffffffff, bsum, off);
+            if (lane == 0 && bsum != 0.0f) atomicAdd(grad_norm_sq, bsum);
+        }
     }
 }
 
 void launch_ternary_ste_mask(const float* W_fp32, const float* alpha,
                              __nv_bfloat16* grad_W_q, int N, cudaStream_t s) {
-    ternary_ste_mask_kernel<<<(N + 255) / 256, 256, 0, s>>>(W_fp32, alpha, grad_W_q, N);
+    int n8 = max(1, (N + 7) / 8);
+    int GRID = min((n8 + 255) / 256, 1024);
+    ternary_ste_mask_kernel<false><<<GRID, 256, 0, s>>>(W_fp32, alpha, 0.0f, grad_W_q, nullptr, N);
     CUDA_CHECK_LAST();
 }
 
-__global__ void paper_ternary_ste_mask_kernel(const float* W, __nv_bfloat16* grad, int N) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < N && fabsf(W[i]) > 1.0f) grad[i] = __float2bfloat16(0.0f);
+void launch_ternary_ste_mask_norm_sq(const float* W_fp32, const float* alpha,
+                                     __nv_bfloat16* grad_W_q, float* grad_norm_sq,
+                                     int N, cudaStream_t s) {
+    int n8 = max(1, (N + 7) / 8);
+    int GRID = min((n8 + 255) / 256, 1024);
+    ternary_ste_mask_kernel<true><<<GRID, 256, 0, s>>>(W_fp32, alpha, 0.0f, grad_W_q, grad_norm_sq, N);
+    CUDA_CHECK_LAST();
 }
 
 void launch_paper_ternary_ste_mask(const float* W, __nv_bfloat16* grad, int N, cudaStream_t s) {
-    paper_ternary_ste_mask_kernel<<<(N + 255) / 256, 256, 0, s>>>(W, grad, N);
+    int n8 = max(1, (N + 7) / 8);
+    int GRID = min((n8 + 255) / 256, 1024);
+    ternary_ste_mask_kernel<false><<<GRID, 256, 0, s>>>(W, nullptr, 1.0f, grad, nullptr, N);
+    CUDA_CHECK_LAST();
+}
+
+void launch_paper_ternary_ste_mask_norm_sq(const float* W, __nv_bfloat16* grad,
+                                           float* grad_norm_sq, int N, cudaStream_t s) {
+    int n8 = max(1, (N + 7) / 8);
+    int GRID = min((n8 + 255) / 256, 1024);
+    ternary_ste_mask_kernel<true><<<GRID, 256, 0, s>>>(W, nullptr, 1.0f, grad, grad_norm_sq, N);
     CUDA_CHECK_LAST();
 }
 
