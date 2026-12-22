@@ -1,17 +1,26 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-title Jarvis-Q1.58-606M
+title Jarvis-Q1.58-1B
 
-rem Runtime knobs (architecture, NVFP4, FP8 LM head, S2, WSD, unfrozen scalars, DeepSeek-V3 MoE are hardcoded)
-if not defined JARVIS_BATCH_SIZE set "JARVIS_BATCH_SIZE=16"
-if not defined JARVIS_SEQ_LEN set "JARVIS_SEQ_LEN=512"
+rem Runtime knobs (NVFP4, FP8 LM head, S2, WSD, unfrozen scalars, DeepSeek-V3 MoE are hardcoded)
+set "JARVIS_LAYERS=28"
+set "JARVIS_DIM=1280"
+set "JARVIS_HEADS=20"
+set "JARVIS_FFN=2560"
+set "JARVIS_N_LAYERS=28"
+set "JARVIS_D_MODEL=1280"
+set "JARVIS_N_HEADS=20"
+set "JARVIS_EXPERT_HIDDEN=2560"
 if not defined JARVIS_EXPERTS set "JARVIS_EXPERTS=4"
-if not defined JARVIS_ACCUM_STEPS set "JARVIS_ACCUM_STEPS=2"
-if not defined JARVIS_LR set "JARVIS_LR=6e-4"
+set "JARVIS_BATCH_SIZE=8"
+set "JARVIS_SEQ_LEN=512"
+set "JARVIS_ACCUM_STEPS=4"
+set "JARVIS_LR=3.5e-4"
 if not defined JARVIS_TRAIN_TOKENS set "JARVIS_TRAIN_TOKENS=400000000"
 if not defined JARVIS_FREEZE_BACKBONE set "JARVIS_FREEZE_BACKBONE=0"
 if not defined JARVIS_THERMAL_GUARD set "JARVIS_THERMAL_GUARD=1"
+if not defined JARVIS_DEFAULT_JT2B set "JARVIS_DEFAULT_JT2B=data\jarvis_1b_e4_1760m_sft_v4.jt2b"
 
 rem Direct command line argument dispatch
 if /i "%~1"=="fresh"   goto train_fresh
@@ -27,10 +36,10 @@ if /i "%~1"=="chat"    goto agent
 :menu
 cls
 echo =====================================================================
-echo                       JARVIS Q1.58 606M
+echo                        JARVIS Q1.58 1B
 echo =====================================================================
 call :show_model_status
-echo Architecture: NVFP4+FP8_LM+ReLU2 ^| S2(int8_blk256+int16_sr+bf16) ^| Top-2 MoE (E=%JARVIS_EXPERTS%)
+echo Architecture: L=%JARVIS_LAYERS% C=%JARVIS_DIM% H=%JARVIS_HEADS% hi=%JARVIS_FFN% E=%JARVIS_EXPERTS% Top-2 MoE ^| NVFP4+FP8_LM+ReLU2 ^| S2
 echo Optimizer: WSD AdamW (lr=%JARVIS_LR%, beta2=0.95, wd=0.1, warmup=3%%, freeze_backbone=%JARVIS_FREEZE_BACKBONE%)
 echo Batch: B=%JARVIS_BATCH_SIZE%, T=%JARVIS_SEQ_LEN%, accum=%JARVIS_ACCUM_STEPS% ^| Budget: %JARVIS_TRAIN_TOKENS% tokens
 echo Thermal guard: ON (GPU throttle 75C, abort 80C)
@@ -199,15 +208,24 @@ if errorlevel 1 exit /b 1
 exit /b 0
 
 :show_model_status
-if exist "data\jarvis_cuda.ckpt" goto checkpoint_ready
+if exist "%JARVIS_DEFAULT_JT2B%" (
+    echo Default inference model: found (%JARVIS_DEFAULT_JT2B%)
+    exit /b 0
+)
+if exist "data\jarvis_1b_e4_1760m.ckpt" (
+    echo Model checkpoint: found (data\jarvis_1b_e4_1760m.ckpt)
+    exit /b 0
+)
+if exist "data\jarvis_cuda.ckpt" (
+    echo Model checkpoint: found (data\jarvis_cuda.ckpt)
+    exit /b 0
+)
 echo Model checkpoint: MISSING (run option 5 to train fresh)
 exit /b 0
 
-:checkpoint_ready
-echo Model checkpoint: found (data\jarvis_cuda.ckpt)
-exit /b 0
-
 :require_checkpoint
+if exist "%JARVIS_DEFAULT_JT2B%" exit /b 0
+if exist "data\jarvis_1b_e4_1760m.ckpt" exit /b 0
 if exist "data\jarvis_cuda.ckpt" exit /b 0
 echo No trained checkpoint found. Choose option 5 to train first.
 exit /b 1

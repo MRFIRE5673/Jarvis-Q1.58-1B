@@ -143,7 +143,7 @@ if FREEZE_BACKBONE not in (0, 1):
     raise ValueError("JARVIS_FREEZE_BACKBONE must be 0 or 1")
 
 NT = B * T * ACC
-tok = np.load(DATA).astype(np.int32)
+tok = np.load(DATA, mmap_mode="r")
 corpus_steps = len(tok) // NT
 if corpus_steps == 0:
     raise ValueError(f"Need at least {NT} tokens, found {len(tok)}")
@@ -357,7 +357,7 @@ for epoch in range(first_epoch, last_epoch + 1):
     for offset in range(start_offset, end_offset):
         i = epoch * corpus_steps + offset
         start = order[offset] * NT
-        batch = tok[start:start + NT]
+        batch = np.asarray(tok[start:start + NT], dtype=np.int32)
         if target_mask is None:
             loss = eng.train_step(batch)
         else:

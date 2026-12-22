@@ -24,7 +24,19 @@ SMOLTALK_REPO = "HuggingFaceTB/smoltalk"
 PY_ALPACA_REPO = "iamtarun/python_code_instructions_18k_alpaca"
 PY_FLYTECH_REPO = "flytech/python-codes-25k"
 METHOD_FRAG_RE = re.compile(r"\bdef\s+\w+\s*\(\s*self\b")
+EXCLUDED_SOURCE_SUBSTRS = ("numina", "metamath")
+LATEX_TEMPLATE_RE = re.compile(
+    r"\\boxed\s*\{|let['’]s denote|\\frac\s*\{|\\dfrac\s*\{|\\sqrt\s*\{|"
+    r"\\begin\s*\{|\\end\s*\{|\\\[|\\\]|\\\(|\\\)|\$\$|"
+    r"\\mathbf\s*\{|\\mathrm\s*\{|\\text\s*\{|\\implies|\\cdot|\\times|"
+    r"\\leq|\\geq|\\neq|\\sum_|\\int_",
+    re.IGNORECASE,
+)
 ASSISTANT_MARKER = ENCODING.encode_ordinary("\nAssistant: ")  # [198, 48902, 25, 220]
+
+
+def has_latex_template(text: str) -> bool:
+    return bool(LATEX_TEMPLATE_RE.search(text))
 
 
 def norm_text(s: str) -> str:
@@ -74,20 +86,22 @@ def is_holdout(key: str) -> bool:
     return hashlib.sha256(key.encode("utf-8", errors="replace")).digest()[0] < 13  # ~5%
 
 
-def collect_smoltalk(chat_budget: int, max_tokens: int):
+def collect_smoltalk(chat_budget: int, max_tokens: int, latex_free: bool = False):
     """Stream across all smoltalk train shards with per-source cap for balanced diversity."""
     paths = sorted(
         p for p in HfApi().list_repo_files(SMOLTALK_REPO, repo_type="dataset")
         if p.startswith("data/all/train-") and p.endswith(".parquet")
     )
-    print(f"[sft-chat] Found {len(paths)} smoltalk train shards", flush=True)
-    # Cap any single sub-source to 20% of chat budget (3.2M tok) so math/rewrite/etc. stay balanced
+    print(f"[sft-chat] Found {len(paths)} smoltalk train shards (latex_free={latex_free})", flush=True)
+    # Cap any single sub-source to 22% of chat budget so math/rewrite/etc. stay balanced
     per_source_cap = int(chat_budget * 0.22)
     source_tok = {}
     examples = []
     holdout_texts = []
     total_tok = 0
     seen = 0
+    skipped_source = 0
+    skipped_latex = 0
     t0 = time.monotonic()
 
     # Pass 1: read shards with balanced per-source cap; skip system messages cleanly
@@ -106,15 +120,22 @@ def collect_smoltalk(chat_budget: int, max_tokens: int):
                     for row in batch.to_pylist():
                         seen += 1
                         sname = str(row.get("source") or "unknown")
+                        if latex_free and any(sub in sname.lower() for sub in EXCLUDED_SOURCE_SUBSTRS):
+                            skipped_source += 1
+                            continue
                         if source_tok.get(sname, 0) >= cap:
                             continue
                         msgs = row.get("messages") or []
                         turns = []
+                        latex_hit = False
                         for m in msgs:
                             role = str(m.get("role") or "").lower()
                             content = norm_text(str(m.get("content") or ""))
                             if role == "system" or not content:
                                 continue
+                            if latex_free and has_latex_template(content):
+                                latex_hit = True
+                                break
                             if role == "user":
                                 if turns and turns[-1][0] == "User":
                                     turns[-1] = ("User", turns[-1][1] + "\n" + content)
@@ -124,6 +145,9 @@ def collect_smoltalk(chat_budget: int, max_tokens: int):
                                 if not turns or turns[-1][0] != "User":
                                     continue
                                 turns.append(("Assistant", content))
+                        if latex_hit:
+                            skipped_latex += 1
+                            continue
                         # Trim trailing user turn if present
                         while turns and turns[-1][0] != "Assistant":
                             turns.pop()
@@ -157,11 +181,12 @@ def collect_smoltalk(chat_budget: int, max_tokens: int):
         if total_tok >= chat_budget - max_tokens:
             break
 
+    print(f"[sft-chat] Filtered: skipped_source={skipped_source:,}, skipped_latex={skipped_latex:,}", flush=True)
     print("[sft-chat] Chat source breakdown:", json.dumps(dict(sorted(source_tok.items(), key=lambda kv: -kv[1]))), flush=True)
     return examples, holdout_texts, total_tok
 
 
-def collect_python(code_budget: int, max_tokens: int):
+def collect_python(code_budget: int, max_tokens: int, latex_free: bool = False):
     """Collect clean standalone Python coding instructions (exclude class-method fragments)."""
     examples = []
     holdout_texts = []
@@ -174,6 +199,8 @@ def collect_python(code_budget: int, max_tokens: int):
         inp = norm_text(inp or "")
         out = norm_text(out or "")
         if not instr or not out or len(out) < 24:
+            return
+        if latex_free and (has_latex_template(instr) or has_latex_template(inp) or has_latex_template(out)):
             return
         if METHOD_FRAG_RE.search(out) and "class " not in out:
             return
@@ -239,6 +266,8 @@ def main():
     p.add_argument("--code-tokens", type=int, default=4_000_000)
     p.add_argument("--max-example-tokens", type=int, default=512)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--latex-free", action="store_true",
+                   help="exclude numina-cot/metamathqa sources and rows containing LaTeX math templates")
     p.add_argument("--output", default=os.path.join("data", "sft_tokens_chat.npy"))
     args = p.parse_args()
 
@@ -248,8 +277,8 @@ def main():
     holdout_path = stem + "_holdout.txt"
     meta_path = stem + ".meta"
 
-    chat_ex, chat_ho, chat_tok = collect_smoltalk(args.chat_tokens, args.max_example_tokens)
-    code_ex, code_ho, code_tok = collect_python(args.code_tokens, args.max_example_tokens)
+    chat_ex, chat_ho, chat_tok = collect_smoltalk(args.chat_tokens, args.max_example_tokens, latex_free=args.latex_free)
+    code_ex, code_ho, code_tok = collect_python(args.code_tokens, args.max_example_tokens, latex_free=args.latex_free)
 
     all_ex = chat_ex + code_ex
     rng = random.Random(args.seed)
@@ -285,6 +314,18 @@ def main():
         assert active >= 12, f"Response too short ({active} tok)"
         prev = ep + 1
     assert cr_count == 0, f"Found {cr_count} carriage returns!"
+    if args.latex_free:
+        bad_src = [s for _, _, s in all_ex if any(sub in s.lower() for sub in EXCLUDED_SOURCE_SUBSTRS)]
+        assert not bad_src, f"Found excluded math sources: {bad_src[:5]}"
+        full_latex_hits = 0
+        prev_l = 0
+        for ep in eot_pos:
+            ep = int(ep)
+            txt = ENCODING.decode(tokens_arr[prev_l:ep].tolist())
+            if "\\boxed{" in txt or "Let's denote" in txt or "Let’s denote" in txt:
+                full_latex_hits += 1
+            prev_l = ep + 1
+        assert full_latex_hits == 0, f"Found {full_latex_hits} LaTeX hits!"
     # Check exact single-turn prompt token tail matches evaluate_jarvis.py
     probe = ENCODING.encode_ordinary("User: Hello\nAssistant: ")
     assert probe[-4:] == ASSISTANT_MARKER, f"Marker mismatch: {probe[-4:]}"
@@ -298,7 +339,8 @@ def main():
             f.write(txt + "\n\n")
     with open(meta_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(
-            f"format=chat-dominant-sft-v1\n"
+            f"format={'chat-dominant-sft-v3-latex-free' if args.latex_free else 'chat-dominant-sft-v1'}\n"
+            f"latex_free={int(args.latex_free)}\n"
             f"chat_source={SMOLTALK_REPO}\n"
             f"code_sources={PY_ALPACA_REPO},{PY_FLYTECH_REPO}\n"
             f"tokenizer=gpt2\n"

@@ -1,24 +1,21 @@
 # jarvis_engine/jarvis_agent.py
 """
-Jarvis Agentic AI Engine
-========================
-Provides autonomous agent capabilities for Jarvis 606M:
-1. Real-time Tool Execution:
-   - `python`: Executes Python code in a subprocess and captures stdout/stderr.
-   - `cmd`: Executes Windows CLI / shell commands.
-   - `read_file` / `write_file`: Local filesystem inspection & editing.
-   - `gpu_info`: Real-time NVIDIA GPU telemetry (VRAM, temps, utilization).
-2. ReAct Autonomous Loop:
-   - Reason -> Act (Tool Call) -> Observe (Tool Result) -> Synthesize Final Answer.
-3. Interactive Agentic Terminal with streaming tokens and inline execution.
+Jarvis CodeAct Agentic AI Engine
+================================
+Unified CodeAct protocol (<thought> + <code> + <observation>) with:
+1. Isolated Python subprocess execution (5s timeout) and workspace-scoped helpers:
+   - read_file, write_file, list_dir, run_shell (gated by confirmation flag), web_search
+2. Native CUDA JT2B inference with 6.28 KB CodeAct FSM logit bitmask & </code> stop trigger.
+3. Multi-turn ReAct/CodeAct loop (up to max_turns=5) with failure-recovery observation feedback.
 """
 
-import os
-import sys
-import time
-import subprocess
-import re
 import argparse
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
 import torch
 
 if sys.platform == "win32":
@@ -30,6 +27,7 @@ if sys.platform == "win32":
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 _CODE_EXECUTION_ENABLED = False
+_SHELL_EXECUTION_ENABLED = False
 JARVIS_ENGINE_PATH = os.path.join(WORKSPACE_ROOT, "jarvis_engine")
 SPARSE_DIR = os.path.join(WORKSPACE_ROOT, "legacy_extensions", "sparse_model_cuda")
 ATTN_DIR = os.path.join(WORKSPACE_ROOT, "legacy_extensions", "associative_attention_cuda")
@@ -39,28 +37,91 @@ for p in [WORKSPACE_ROOT, JARVIS_ENGINE_PATH, SPARSE_DIR, ATTN_DIR]:
         sys.path.insert(0, p)
 
 from evaluate_jarvis import (
+    get_autocast,
+    get_native_engine,
     load_jarvis_model,
     load_jt2b_engine,
     resolve_default_ckpt,
-    sample_next_token,
     resolve_device,
-    get_autocast,
-    sync_device,
-    empty_device_cache,
+    sample_next_token,
 )
 from tokenizer import ENCODING, StreamingDecoder
 
+CODE_BLOCK_RE = re.compile(r"<code>\s*([\s\S]*?)</code>", re.IGNORECASE)
+# All GPT-2 token prefixes ending with '</' + 'code' (8189) + '>' (29)
+STOP_TOKEN_SEQS = [[p, 8189, 29] for p in (3556, 7359, 12240, 23984, 25970, 36475)]
+# Keep exact User: ...\nAssistant:  template used during SFT (no unseen System: header by default)
+SYSTEM_PROMPT = ""
 
-# ---------------------------------------------------------------------------
-# Tool Implementations
-# ---------------------------------------------------------------------------
+# Subprocess helper prelude (workspace-scoped I/O + gated run_shell + web_search)
+_HELPER_PRELUDE = r'''
+import json, os, subprocess, urllib.parse, urllib.request
+
+_WS_ROOT = os.path.realpath(os.environ["JARVIS_WS_ROOT"])
+_ALLOW_SHELL = os.environ.get("JARVIS_ALLOW_SHELL", "0") == "1"
+
+def _scoped(path):
+    target = os.path.realpath(os.path.join(_WS_ROOT, path))
+    if os.path.commonpath((_WS_ROOT, target)) != _WS_ROOT:
+        raise ValueError(f"Path escapes workspace: {path}")
+    return target
+
+def list_dir(path="."):
+    target = _scoped(path)
+    if not os.path.isdir(target):
+        raise FileNotFoundError(f"Directory not found: {path}")
+    return sorted(os.listdir(target))
+
+def read_file(path, max_lines=100):
+    target = _scoped(path)
+    with open(target, "r", encoding="utf-8", errors="replace") as f:
+        lines = [f.readline() for _ in range(max_lines)]
+    return "".join(lines)
+
+def write_file(path, content):
+    target = _scoped(path)
+    parent = os.path.dirname(target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(target, "w", encoding="utf-8", errors="replace") as f:
+        f.write(str(content))
+    return f"Wrote {len(str(content))} chars to {path}"
+
+def run_shell(command, timeout=5):
+    if not _ALLOW_SHELL:
+        return "[Blocked: run_shell disabled without shell confirmation]"
+    res = subprocess.run(
+        command, shell=True, capture_output=True, text=True,
+        timeout=timeout, cwd=_WS_ROOT
+    )
+    out = (res.stdout or "").strip()
+    err = (res.stderr or "").strip()
+    parts = [p for p in (out, f"[STDERR]: {err}" if err else "") if p]
+    parts.append(f"(exit code: {res.returncode})")
+    return "\n".join(parts)
+
+def web_search(query, max_results=5):
+    url = "https://api.duckduckgo.com/?q=" + urllib.parse.quote(str(query)) + "&format=json&no_html=1"
+    try:
+        with urllib.request.urlopen(url, timeout=4) as r:
+            data = json.loads(r.read().decode("utf-8", errors="replace"))
+        items = []
+        if data.get("AbstractText"):
+            items.append(data["AbstractText"])
+        for t in data.get("RelatedTopics", [])[:max_results]:
+            if isinstance(t, dict) and t.get("Text"):
+                items.append(t["Text"])
+        return "\n".join(items[:max_results]) if items else "No instant results found."
+    except Exception as e:
+        return f"[web_search error: {e}]"
+'''
+
 
 class AgentTools:
-    """Core local execution tools for Jarvis Agent."""
+    """Sandboxed local execution helpers for Jarvis CodeAct Agent."""
 
     @staticmethod
     def _workspace_path(filepath: str) -> str:
-        """Resolve a path and reject escapes from the agent workspace."""
         root = os.path.realpath(WORKSPACE_ROOT)
         target = os.path.realpath(os.path.join(root, filepath))
         if os.path.commonpath((root, target)) != root:
@@ -68,343 +129,384 @@ class AgentTools:
         return target
 
     @staticmethod
-    def run_python(code: str, timeout: int = 15) -> str:
-        """Executes Python code in a fresh subprocess and returns stdout/stderr."""
+    def run_python(code: str, timeout: int = 5) -> str:
         if not _CODE_EXECUTION_ENABLED:
-            return "[Blocked: enable Python/CMD execution for this session at startup first]"
+            return "[Blocked: Python execution disabled; pass --allow-exec or confirm YES at startup]"
         if not code.strip():
-            return "[Error: Empty python code]"
+            return "[Error: Empty Python code]"
+        tmp_path = None
         try:
-            start_t = time.perf_counter()
+            with tempfile.NamedTemporaryFile(
+                "w", suffix=".py", delete=False, encoding="utf-8", newline="\n"
+            ) as tf:
+                tf.write(_HELPER_PRELUDE + "\n# --- AGENT CODE ---\n" + code + "\n")
+                tmp_path = tf.name
+            env = os.environ.copy()
+            env["JARVIS_WS_ROOT"] = WORKSPACE_ROOT
+            env["JARVIS_ALLOW_SHELL"] = "1" if _SHELL_EXECUTION_ENABLED else "0"
+            t0 = time.perf_counter()
             res = subprocess.run(
-                [sys.executable, "-c", code],
+                [sys.executable, "-I", tmp_path],
                 capture_output=True,
                 text=True,
                 timeout=timeout,
-                cwd=WORKSPACE_ROOT
+                cwd=WORKSPACE_ROOT,
+                env=env,
             )
-            elapsed = time.perf_counter() - start_t
-            out = res.stdout.strip()
-            err = res.stderr.strip()
-            status = f"Execution completed in {elapsed:.3f}s (exit code: {res.returncode})"
-            if err and out:
-                return f"{out}\n[STDERR]: {err}\n({status})"
-            elif err:
-                return f"[STDERR]: {err}\n({status})"
-            elif out:
-                return f"{out}\n({status})"
-            else:
-                return f"[Success: Code executed cleanly with no output] ({status})"
+            elapsed = time.perf_counter() - t0
+            out = (res.stdout or "").strip()
+            err = (res.stderr or "").strip()
+            # Replace temp filename with <agent> for clean tracebacks
+            if tmp_path:
+                err = err.replace(tmp_path, "<agent>")
+            parts = []
+            if out:
+                parts.append(out)
+            if err:
+                parts.append(err)
+            if not parts:
+                parts.append("[No output]")
+            body = "\n".join(parts)
+            if len(body) > 800:
+                body = body[:797] + "..."
+            return f"{body}\n(exit code: {res.returncode}, {elapsed:.2f}s)"
         except subprocess.TimeoutExpired:
-            return f"[Error: Execution timed out after {timeout} seconds]"
+            return f"[Error: Execution timed out after {timeout}s]"
         except Exception as e:
-            return f"[Execution Error: {str(e)}]"
+            return f"[Execution Error: {e}]"
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     @staticmethod
-    def run_cmd(command: str, timeout: int = 15) -> str:
-        """Executes a Windows shell command and returns output."""
-        if not _CODE_EXECUTION_ENABLED:
-            return "[Blocked: enable Python/CMD execution for this session at startup first]"
-        if not command.strip():
-            return "[Error: Empty command]"
-        try:
-            start_t = time.perf_counter()
-            res = subprocess.run(
-                command,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                cwd=WORKSPACE_ROOT
-            )
-            elapsed = time.perf_counter() - start_t
-            out = res.stdout.strip()
-            err = res.stderr.strip()
-            status = f"Completed in {elapsed:.3f}s (exit code: {res.returncode})"
-            if err and out:
-                return f"{out}\n[STDERR]: {err}\n({status})"
-            elif err:
-                return f"[STDERR]: {err}\n({status})"
-            elif out:
-                return f"{out}\n({status})"
-            else:
-                return f"[Command succeeded with no output] ({status})"
-        except subprocess.TimeoutExpired:
-            return f"[Error: Command timed out after {timeout}s]"
-        except Exception as e:
-            return f"[Command Error: {str(e)}]"
+    def list_dir(path: str = ".") -> str:
+        target = AgentTools._workspace_path(path)
+        return str(sorted(os.listdir(target)))
 
     @staticmethod
     def read_file(filepath: str, max_lines: int = 100) -> str:
-        """Reads up to max_lines from a file."""
         target = AgentTools._workspace_path(filepath)
         if not os.path.exists(target):
             return f"[Error: File not found: {filepath}]"
-        try:
-            with open(target, "r", encoding="utf-8", errors="replace") as f:
-                lines = [f.readline() for _ in range(max_lines)]
-            content = "".join(lines)
-            return content if content else "[Empty file]"
-        except Exception as e:
-            return f"[Read Error: {str(e)}]"
+        with open(target, "r", encoding="utf-8", errors="replace") as f:
+            return "".join(f.readline() for _ in range(max_lines)) or "[Empty file]"
 
     @staticmethod
     def write_file(filepath: str, content: str) -> str:
-        """Writes text content to a file."""
-        try:
-            target = AgentTools._workspace_path(filepath)
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            with open(target, "w", encoding="utf-8", errors="replace") as f:
-                f.write(content)
-            return f"[Success: Wrote {len(content)} characters to {filepath}]"
-        except Exception as e:
-            return f"[Write Error: {str(e)}]"
+        target = AgentTools._workspace_path(filepath)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8", errors="replace") as f:
+            f.write(content)
+        return f"[Success: Wrote {len(content)} characters to {filepath}]"
 
     @staticmethod
     def gpu_info() -> str:
-        """Queries GPU status and memory."""
         if not torch.cuda.is_available():
             return "No CUDA GPU detected."
         name = torch.cuda.get_device_name(0)
         alloc = torch.cuda.memory_allocated() / (1024 ** 3)
-        reserved = torch.cuda.memory_reserved() / (1024 ** 3)
-        max_alloc = torch.cuda.max_memory_allocated() / (1024 ** 3)
         native_line = ""
         try:
             from jarvis_engine.cuda_engine import eng
             if eng is not None:
                 mi = eng.memory_info()
-                native_line = f"\nDevice Used:    {mi['used_mb']} / {mi['total_mb']} MiB"
+                native_line = f"\nDevice Used: {mi['used_mb']} / {mi['total_mb']} MiB"
         except Exception:
             pass
-        return (
-            f"GPU: {name}\n"
-            f"VRAM Allocated: {alloc:.2f} GB\n"
-            f"VRAM Reserved:  {reserved:.2f} GB\n"
-            f"Peak VRAM:      {max_alloc:.2f} GB"
-            f"{native_line}"
-        )
+        return f"GPU: {name}\nPyTorch Alloc: {alloc:.2f} GB{native_line}"
 
 
-# ---------------------------------------------------------------------------
-# ReAct Agent Prompt & Parser
-# ---------------------------------------------------------------------------
-
-AGENT_SYSTEM_PROMPT = """You are Jarvis, an Agentic AI assistant with access to local tools:
-1. `run_python`: Run Python scripts and capture output.
-2. `run_cmd`: Run system shell commands.
-3. `read_file`: Read file contents.
-4. `write_file`: Write file contents.
-5. `gpu_info`: Check NVIDIA GPU status.
-
-When you need to act, format your tool call as:
-Action: <tool_name>
-```
-<tool_arguments>
-```
-Then wait for the Observation before continuing.
-"""
+def extract_code_block(text: str):
+    """Extract the last <code>...</code> payload emitted in a turn, or None."""
+    matches = CODE_BLOCK_RE.findall(text)
+    if not matches:
+        return None
+    return matches[-1].strip()
 
 
-def extract_tool_calls(text: str):
-    """
-    Parses tool actions from text. Supports:
-    1. Action: <tool>\n```...\n```
-    2. Direct ```python ... ``` blocks
-    """
-    calls = []
-    # Pattern 1: Action: <tool_name>\n```(?:lang)?\n(content)\n```
-    p1 = re.findall(r"Action:\s*([a-zA-Z0-9_]+)\s*```[a-zA-Z]*\n([\s\S]*?)```", text)
-    for tool_name, content in p1:
-        calls.append((tool_name.strip().lower(), content.strip()))
+def trim_context_for_rope(text: str, max_tokens: int = 384):
+    """Keep prompt IDs bounded below rope_period=512 while preserving the latest observation."""
+    ids = ENCODING.encode_ordinary(text)
+    if len(ids) <= max_tokens:
+        return ids
+    # Keep first ~64 tokens (User request) + tail ~(max_tokens - 64) tokens
+    head = ids[:64]
+    tail = ids[-(max_tokens - 64):]
+    return head + tail
 
-    # Pattern 2: standalone ```python ... ``` if no Action specified
-    if not calls:
-        p2 = re.findall(r"```python\n([\s\S]*?)```", text)
-        for code in p2:
-            calls.append(("run_python", code.strip()))
-
-    return calls
-
-
-def execute_tool(tool_name: str, arg: str) -> str:
-    """Dispatches a tool call to AgentTools."""
-    tn = tool_name.lower().replace("-", "_")
-    if tn in ["run_python", "python", "py"]:
-        return AgentTools.run_python(arg)
-    elif tn in ["run_cmd", "cmd", "shell", "bash"]:
-        return AgentTools.run_cmd(arg)
-    elif tn in ["read_file", "read"]:
-        return AgentTools.read_file(arg)
-    elif tn in ["write_file", "write"]:
-        parts = arg.split("\n", 1)
-        path = parts[0].strip()
-        body = parts[1] if len(parts) > 1 else ""
-        return AgentTools.write_file(path, body)
-    elif tn in ["gpu_info", "gpu"]:
-        return AgentTools.gpu_info()
-    else:
-        return f"[Unknown tool: {tool_name}]"
-
-
-# ---------------------------------------------------------------------------
-# Agentic Execution Loop
-# ---------------------------------------------------------------------------
 
 class JarvisAgent:
-    def __init__(self, model, enc, device="auto", ckpt_path=None, native_eng=None):
+    def __init__(self, model, enc, device="auto", ckpt_path=None, native_eng=None,
+                 use_fsm=True, rep_penalty=1.2, max_history_tokens=480,
+                 system_prompt=SYSTEM_PROMPT):
         self.model = model
         self.enc = enc
         self.device = resolve_device(device)
         self.ckpt_path = ckpt_path
         self.native_eng = native_eng
-        self.auto_execute = False
+        self.auto_execute = True
+        self.use_fsm = use_fsm
+        self.rep_penalty = rep_penalty
+        self.max_history_tokens = max_history_tokens
+        self.system_prompt = system_prompt.strip()
+        self.last_stats = {}
+        self.history_text = ""
+        self._pos = 0
+        self._state_seeded = False
+
+    def reset_conversation(self):
+        """Clear rolling transcript and O(1) recurrent decode state."""
+        self.history_text = ""
+        self._pos = 0
+        self._state_seeded = False
+        if self.native_eng is not None and hasattr(self.native_eng, "reset_decode_state"):
+            self.native_eng.reset_decode_state()
+        if self.model is not None and hasattr(self.model, "reset_state"):
+            self.model.reset_state()
+
+    def _seed_if_needed(self, pending_new_tokens: int, max_tokens: int, native_eng):
+        """Reset only on session start or when context would exceed max_history_tokens."""
+        need_reset = (not self._state_seeded) or (
+            self._pos + pending_new_tokens + max_tokens > self.max_history_tokens
+        )
+        if need_reset:
+            native_eng.reset_decode_state()
+            self._pos = 0
+            self._state_seeded = True
+            header = (self.system_prompt + "\n") if self.system_prompt else ""
+            self.history_text = header
+            return header, True
+        return "", False
 
     def format_prompt(self, prompt: str) -> str:
-        """Applies conversational instruction framing matching the SFT dataset."""
         s = prompt.strip()
-        if s.startswith("User:") or s.startswith("System:") or s.startswith("def ") or s.startswith("import "):
+        if s.startswith("User:") or s.startswith("System:"):
             return s
-        return f"User: {s}\nAssistant: "
+        prefix = "" if (not self.history_text or self.history_text.endswith("\n")) else "\n"
+        return f"{prefix}User: {s}\nAssistant: "
 
-    def generate_response(self, prompt: str, max_tokens: int = 200, temp: float = 0.4):
-        """Streams generation from model using native CUDA engine (JT2B packed fast path) with fallback."""
-        stop_sequences = ["\nUser:", "User:", "<|endoftext|>", "\n\n\n"]
-        formatted_prompt = self.format_prompt(prompt)
+    def _generate_chunk(self, delta_text: str, max_tokens: int = 200, temp: float = 0.2):
+        """Incrementally feed delta_text into O(1) recurrent state (no reset between turns)."""
+        stop_texts = ["\nUser:", "<|endoftext|>"]
+        delta_ids = self.enc.encode_ordinary(delta_text) if delta_text else []
 
         if self.device == "cuda" and torch.cuda.is_available():
-            try:
-                from evaluate_jarvis import get_native_engine
-                native_eng = self.native_eng or get_native_engine(self.ckpt_path)
-                if native_eng is not None:
-                    self.native_eng = native_eng
-                    prompt_ids = self.enc.encode_ordinary(formatted_prompt)
-                    if not prompt_ids:
-                        prompt_ids = [self.enc.eot_token]
-                    decoded_parts = []
-                    decoder = StreamingDecoder(self.enc)
-                    stopped = [False]
+            native_eng = self.native_eng or get_native_engine(self.ckpt_path)
+            if native_eng is not None:
+                self.native_eng = native_eng
+                if hasattr(native_eng, "set_codeact_fsm"):
+                    native_eng.set_codeact_fsm(bool(self.use_fsm))
+                seed_prefix, did_reset = self._seed_if_needed(len(delta_ids), max_tokens, native_eng)
+                if seed_prefix:
+                    feed_text = seed_prefix + delta_text
+                    feed_ids = self.enc.encode_ordinary(feed_text)
+                else:
+                    feed_text = delta_text
+                    feed_ids = delta_ids
+                if not feed_ids:
+                    feed_ids = [self.enc.eot_token]
 
-                    def stream_cb(tok_id):
-                        if stopped[0]:
-                            return
-                        delta = decoder.push(tok_id)
-                        if delta:
-                            decoded_parts.append(delta)
-                            accum = "".join(decoded_parts)
-                            for stop_s in stop_sequences:
-                                if stop_s in accum:
-                                    stopped[0] = True
-                                    return
-                            sys.stdout.write(delta)
-                            sys.stdout.flush()
+                # Track rolling transcript
+                self.history_text += delta_text
+                decoded_parts = []
+                gen_ids = []
+                decoder = StreamingDecoder(self.enc)
+                stopped_text = False
+                hit_code_close = False
 
-                    native_eng.generate(prompt_ids, max_tokens, temp, 0.85, 40, stream_cb, 1.4)
-                    tail = decoder.finish()
-                    if tail and not stopped[0]:
-                        decoded_parts.append(tail)
-                        sys.stdout.write(tail)
-                    sys.stdout.write("\n")
+                t0 = time.perf_counter()
+                cur_tok = feed_ids[0]
+                for idx, tid in enumerate(feed_ids):
+                    is_last = (idx == len(feed_ids) - 1)
+                    cur_tok = native_eng.decode_step(
+                        tid, self._pos, temp, 0.9, 40, self.rep_penalty, is_last
+                    )
+                    self._pos += 1
+
+                for _ in range(max_tokens):
+                    if cur_tok == self.enc.eot_token:
+                        break
+                    gen_ids.append(cur_tok)
+                    delta = decoder.push(cur_tok)
+                    if delta:
+                        decoded_parts.append(delta)
+                        accum = "".join(decoded_parts)
+                        for st in stop_texts:
+                            if st in accum:
+                                stopped_text = True
+                                break
+                        if stopped_text:
+                            break
+                        sys.stdout.write(delta)
+                        sys.stdout.flush()
+
+                    for seq in STOP_TOKEN_SEQS:
+                        if len(gen_ids) >= len(seq) and gen_ids[-len(seq):] == seq:
+                            hit_code_close = True
+                            break
+                    if hit_code_close:
+                        native_eng.decode_step(
+                            cur_tok, self._pos, temp, 0.9, 40, self.rep_penalty, False
+                        )
+                        self._pos += 1
+                        break
+
+                    next_tok = native_eng.decode_step(
+                        cur_tok, self._pos, temp, 0.9, 40, self.rep_penalty, True
+                    )
+                    self._pos += 1
+                    cur_tok = next_tok
+
+                dt = time.perf_counter() - t0
+                tail = decoder.finish()
+                if tail and not stopped_text:
+                    decoded_parts.append(tail)
+                    sys.stdout.write(tail)
                     sys.stdout.flush()
 
-                    result = "".join(decoded_parts)
-                    for stop_s in stop_sequences:
-                        if stop_s in result:
-                            result = result.split(stop_s, 1)[0]
-                    return result.strip()
-            except Exception as e:
-                if self.model is None:
-                    raise
-                print(f"[agent] Native fallback to PyTorch: {e}", file=sys.stderr)
+                self.last_stats["tokens"] = self.last_stats.get("tokens", 0) + len(gen_ids)
+                self.last_stats["time_s"] = self.last_stats.get("time_s", 0.0) + dt
+                self.last_stats["pos"] = self._pos
+                self.last_stats["reset"] = self.last_stats.get("reset", False) or did_reset
 
+                text = "".join(decoded_parts)
+                for st in stop_texts:
+                    if st in text:
+                        text = text.split(st, 1)[0]
+                self.history_text += text
+                return text
+
+        # PyTorch fallback (uses full rolling history_text)
+        if self.model is None:
+            raise RuntimeError("Neither native CUDA engine nor PyTorch model is available.")
+        if not self.history_text:
+            self.history_text = (self.system_prompt + "\n") if self.system_prompt else ""
+        self.history_text += delta_text
+        ctx_ids = trim_context_for_rope(self.history_text, max_tokens=self.max_history_tokens)
         self.model.eval()
         self.model.reset_state()
-        prompt_ids = self.enc.encode_ordinary(formatted_prompt)
-        if not prompt_ids:
-            prompt_ids = [self.enc.eot_token]
-
-        context = torch.tensor(prompt_ids, dtype=torch.long, device=self.device).unsqueeze(0)
+        context = torch.tensor(ctx_ids, dtype=torch.long, device=self.device).unsqueeze(0)
         with get_autocast(self.device):
             logits, _ = self.model(context, persist_state=True)
-
-        next_logits = logits[:, -1, :].float()
-        next_tok = sample_next_token(next_logits, temperature=temp, top_k=40, top_p=0.85,
-                                     repetition_penalty=1.4, prev_tokens=prompt_ids,
-                                     no_repeat_ngram_size=4)
-
-        token_ids = []
+        next_tok = sample_next_token(
+            logits[:, -1, :].float(), temperature=temp, top_k=40, top_p=0.9,
+            repetition_penalty=self.rep_penalty, prev_tokens=ctx_ids, no_repeat_ngram_size=4,
+        )
         decoded_parts = []
         decoder = StreamingDecoder(self.enc)
+        token_ids = []
         for _ in range(max_tokens):
             tid = next_tok.item()
             if tid == self.enc.eot_token:
                 break
             token_ids.append(tid)
             delta = decoder.push(tid)
-            decoded_parts.append(delta)
-            accum = "".join(decoded_parts)
-            if any(stop_s in accum for stop_s in stop_sequences):
-                break
             if delta:
+                decoded_parts.append(delta)
                 sys.stdout.write(delta)
                 sys.stdout.flush()
-
+            accum = "".join(decoded_parts)
+            if "</code>" in accum or any(st in accum for st in stop_texts):
+                break
             with get_autocast(self.device):
                 logits, _ = self.model(next_tok, persist_state=True)
-            next_logits = logits[:, -1, :].float()
-            seen = prompt_ids + token_ids
-            next_tok = sample_next_token(next_logits, temperature=temp, top_k=40, top_p=0.85,
-                                         repetition_penalty=1.4, prev_tokens=seen,
-                                         no_repeat_ngram_size=4)
-
+            next_tok = sample_next_token(
+                logits[:, -1, :].float(), temperature=temp, top_k=40, top_p=0.9,
+                repetition_penalty=self.rep_penalty, prev_tokens=ctx_ids + token_ids,
+                no_repeat_ngram_size=4,
+            )
         tail = decoder.finish()
         if tail:
             decoded_parts.append(tail)
             sys.stdout.write(tail)
-        sys.stdout.write("\n")
-        sys.stdout.flush()
+            sys.stdout.flush()
         self.model.reset_state()
-        result = "".join(decoded_parts)
-        for stop_s in stop_sequences:
-            if stop_s in result:
-                result = result.split(stop_s, 1)[0]
-        return result.strip()
+        text = "".join(decoded_parts)
+        for st in stop_texts:
+            if st in text:
+                text = text.split(st, 1)[0]
+        self.history_text += text
+        return text
 
-    def run_agentic_turn(self, user_query: str):
-        """
-        Executes an agentic reasoning & action cycle for a user query.
-        """
-        print(f"\n[JARVIS AGENT] Processing goal: '{user_query}'")
-        output = self.generate_response(user_query, max_tokens=128, temp=0.6)
+    def run_agentic_turn(self, user_query: str, max_turns: int = 5,
+                         max_tokens_per_turn: int = 200, temp: float = 0.2):
+        """Run full CodeAct loop preserving rolling transcript & O(1) recurrent state across turns."""
+        self.last_stats = {"tokens": 0, "time_s": 0.0, "turns": 0, "tool_calls": 0, "pos": self._pos, "reset": False}
+        delta_text = self.format_prompt(user_query)
+        transcript = [delta_text]
+        print(f"\n[JARVIS AGENT] {user_query}")
+        print("Assistant: ", end="", flush=True)
 
-        # Detect any tool actions generated by the model
-        tool_calls = extract_tool_calls(output)
-        if tool_calls and self.auto_execute:
-            for tool, arg in tool_calls:
-                print(f"\n[Auto-Executing Action: {tool}]")
-                obs = execute_tool(tool, arg)
-                print(f"Observation:\n{obs}")
+        for turn in range(1, max_turns + 1):
+            self.last_stats["turns"] = turn
+            chunk = self._generate_chunk(delta_text, max_tokens=max_tokens_per_turn, temp=temp)
+            transcript.append(chunk)
+
+            code = extract_code_block(chunk)
+            if code is None or not self.auto_execute:
+                if not chunk.endswith("\n"):
+                    self.history_text += "\n"
+                print()
+                break
+
+            self.last_stats["tool_calls"] += 1
+            obs = AgentTools.run_python(code, timeout=5)
+            obs_block = f"\n<observation>\n{obs}\n</observation>\n"
+            sys.stdout.write(obs_block)
+            sys.stdout.flush()
+            delta_text = obs_block
+            transcript.append(obs_block)
+
+            if turn == max_turns:
+                print("\n[Reached max_turns=5]")
+
+        toks = self.last_stats["tokens"]
+        ts = self.last_stats["time_s"]
+        if ts > 0:
+            self.last_stats["tok_per_s"] = toks / ts
+        return "".join(transcript)
 
 
 def run_interactive_agent():
-    global _CODE_EXECUTION_ENABLED
-    parser = argparse.ArgumentParser(description="Jarvis Agentic AI Terminal")
-    parser.add_argument("--ckpt", type=str, default=None, help="Checkpoint to load (optional)")
-    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu", "mps"],
-                        help="Execution device: auto, cuda, cpu, or mps (default: auto)")
-    parser.add_argument("--auto", action="store_true", default=False, help="Auto-execute generated tools")
+    global _CODE_EXECUTION_ENABLED, _SHELL_EXECUTION_ENABLED
+    parser = argparse.ArgumentParser(description="Jarvis CodeAct Agentic AI Terminal")
+    parser.add_argument("--ckpt", type=str, default=None, help="Checkpoint (.jt2b or .ckpt)")
+    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu", "mps"])
+    parser.add_argument("--prompt", action="append", default=None,
+                        help="Run task(s) non-interactively (repeat --prompt for multi-turn session)")
+    parser.add_argument("--auto", action="store_true", default=False, help="Auto-execute <code> blocks")
+    parser.add_argument("--allow-exec", action="store_true", default=False,
+                        help="Enable sandboxed Python subprocess execution (5s timeout)")
+    parser.add_argument("--allow-shell", action="store_true", default=False,
+                        help="Allow run_shell() inside Python tool blocks")
+    parser.add_argument("--no-fsm", action="store_true", default=False,
+                        help="Disable CodeAct FSM logit bitmask")
+    parser.add_argument("--max-turns", type=int, default=5)
+    parser.add_argument("--max-tokens", type=int, default=200)
+    parser.add_argument("--max-history-tokens", type=int, default=480)
+    parser.add_argument("--temp", type=float, default=0.2)
+    parser.add_argument("--rep-penalty", type=float, default=1.2)
     args = parser.parse_args()
 
-    try:
-        answer = input(
-            "Allow model-generated Python and shell commands for this session? "
-            "They run with your user account permissions. Type YES to enable: "
-        ).strip()
-    except (EOFError, KeyboardInterrupt):
-        answer = ""
-    _CODE_EXECUTION_ENABLED = answer.strip().upper() in ("YES", "Y")
-    if not _CODE_EXECUTION_ENABLED:
-        print("Python/CMD tools are disabled for this session; file and GPU tools remain available.")
+    if args.prompt is not None:
+        _CODE_EXECUTION_ENABLED = bool(args.allow_exec)
+        _SHELL_EXECUTION_ENABLED = bool(args.allow_shell)
+    else:
+        try:
+            answer = input(
+                "Allow model-generated Python and shell commands for this session? "
+                "They run with your user account permissions. Type y/YES to enable: "
+            ).strip()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        enabled = answer.strip().lower() in ("yes", "y")
+        _CODE_EXECUTION_ENABLED = enabled or bool(args.allow_exec)
+        _SHELL_EXECUTION_ENABLED = enabled or bool(args.allow_shell)
+        if not _CODE_EXECUTION_ENABLED:
+            print("Python/shell execution disabled for this session.")
 
     device = resolve_device(args.device)
     resolved_hint = resolve_default_ckpt(args.ckpt)
@@ -414,18 +516,33 @@ def run_interactive_agent():
     else:
         model, ckpt_path, step = load_jarvis_model(args.ckpt, device=device)
         native_eng = None
-    enc = ENCODING
-    agent = JarvisAgent(model, enc, device=device, ckpt_path=ckpt_path, native_eng=native_eng)
-    agent.auto_execute = args.auto
+
+    agent = JarvisAgent(
+        model, ENCODING, device=device, ckpt_path=ckpt_path,
+        native_eng=native_eng, use_fsm=not args.no_fsm, rep_penalty=args.rep_penalty,
+        max_history_tokens=args.max_history_tokens,
+    )
+    agent.auto_execute = args.auto or (args.prompt is not None and _CODE_EXECUTION_ENABLED)
+
+    if args.prompt is not None:
+        for p in args.prompt:
+            agent.run_agentic_turn(
+                p, max_turns=args.max_turns,
+                max_tokens_per_turn=args.max_tokens, temp=args.temp,
+            )
+            s = agent.last_stats
+            print(
+                f"[stats] turns={s.get('turns',0)} tool_calls={s.get('tool_calls',0)} "
+                f"tokens={s.get('tokens',0)} pos={s.get('pos',0)} reset={s.get('reset',False)} "
+                f"time={s.get('time_s',0):.2f}s tok/s={s.get('tok_per_s',0):.1f}"
+            )
+        return
 
     print("\n" + "=" * 60)
-    print("                 JARVIS AGENTIC AI TERMINAL                 ")
+    print("              JARVIS CODEACT AGENTIC TERMINAL               ")
     print("=" * 60)
-    print("Commands:")
-    print("  /tools       - List available local tools")
-    print("  /gpu         - Show live GPU telemetry")
-    print("  /auto [on/off]- Toggle automatic tool execution (Python/CMD still require startup consent)")
-    print("  /exit        - Exit the agent terminal")
+    print("Helpers inside <code>: read_file, write_file, list_dir, run_shell, web_search")
+    print("Commands: /tools  /gpu  /reset  /auto [on/off]  /exit")
     print("=" * 60 + "\n")
 
     while True:
@@ -434,34 +551,29 @@ def run_interactive_agent():
         except (EOFError, KeyboardInterrupt):
             print("\nExiting Jarvis Agent.")
             break
-
         if not query:
             continue
-        if query in ["/exit", "/quit"]:
-            print("Exiting Jarvis Agent.")
+        if query in ("/exit", "/quit"):
             break
         elif query == "/tools":
-            print("\nAvailable Tools:")
-            print("  1. run_python - Execute Python code and view stdout/stderr")
-            print("  2. run_cmd    - Execute shell/cmd commands")
-            print("  3. read_file  - Inspect file contents")
-            print("  4. write_file - Create or edit files")
-            print("  5. gpu_info   - Live NVIDIA VRAM and temperature metrics\n")
+            print("Helpers: read_file, write_file, list_dir, run_shell, web_search (5s timeout)")
             continue
         elif query == "/gpu":
-            print("\n" + AgentTools.gpu_info() + "\n")
+            print(AgentTools.gpu_info())
+            continue
+        elif query == "/reset":
+            agent.reset_conversation()
+            print("[State] Conversation transcript and recurrent state cleared.")
             continue
         elif query.startswith("/auto"):
             parts = query.split()
-            if len(parts) > 1 and parts[1].lower() in ["off", "false", "0"]:
-                agent.auto_execute = False
-                print("[Auto-execution: OFF - generated tool calls will not run]")
-            else:
-                agent.auto_execute = True
-                print("[Auto-execution: ON - generated tool calls run automatically]")
+            agent.auto_execute = not (len(parts) > 1 and parts[1].lower() in ("off", "false", "0"))
+            print(f"[Auto-execution: {'ON' if agent.auto_execute else 'OFF'}]")
             continue
-
-        agent.run_agentic_turn(query)
+        agent.run_agentic_turn(
+            query, max_turns=args.max_turns,
+            max_tokens_per_turn=args.max_tokens, temp=args.temp,
+        )
         print()
 
 

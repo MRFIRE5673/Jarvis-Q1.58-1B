@@ -101,6 +101,12 @@ struct DecodeWorkspace {
     std::vector<float> sample_probs;
     std::vector<int>   recent_history;
 
+    // Optional 50,304-bit (6,288-byte) token logit bitmask & CodeAct tag FSM
+    std::vector<uint8_t> custom_bitmask;
+    std::vector<uint8_t> fsm_bitmask;
+    bool codeact_fsm_enabled = false;
+    int  fsm_state = 0; // 0=OUTSIDE, 1=IN_THOUGHT, 2=IN_CODE
+
     int  alloc_L = 0, alloc_C = 0, alloc_H = 0, alloc_D = 0, alloc_hi = 0, alloc_Vp = 0;
     bool initialized = false;
 };
@@ -587,28 +593,135 @@ __global__ void relu2_1d_k(__nv_bfloat16* x, int N) {
     }
 }
 
+// CodeAct GPT-2 token sequences & 6.28 KB (50,304-bit) FSM logit bitmask
+// '<thought>'=[27,28895,29], '</thought>'=[3556,28895,29]
+// '<code>'=[27,8189,29],     '</code>'=[3556,8189,29]
+// '<observation>'=[27,672,3168,341,29], '</observation>'=[3556,672,3168,341,29]
+static constexpr size_t kLogitBitmaskBytes = 6288; // 50,304 / 8
+
+static inline bool ends_with_toks(const std::vector<int>& h, std::initializer_list<int> pat) {
+    if (h.size() < pat.size()) return false;
+    size_t off = h.size() - pat.size();
+    size_t i = 0;
+    for (int t : pat) {
+        if (h[off + i++] != t) return false;
+    }
+    return true;
+}
+
+static inline bool is_open_lt(int t) {
+    return t == 27 || t == 1279 || t == 6927 || t == 22039 || t == 28725 ||
+           t == 29847 || t == 33490 || t == 38155 || t == 49778;
+}
+
+static inline bool is_close_prefix(int t) {
+    return t == 3556 || t == 7359 || t == 12240 || t == 23984 || t == 25970 || t == 36475;
+}
+
+static inline void mask_bit_clear(std::vector<uint8_t>& m, int tok) {
+    if (tok >= 0 && (size_t)(tok >> 3) < m.size())
+        m[(size_t)(tok >> 3)] &= (uint8_t)~(1u << (tok & 7));
+}
+
+static void update_codeact_fsm_state(int tok) {
+    if (!dws.codeact_fsm_enabled) return;
+    const auto& h = dws.recent_history;
+    (void)tok;
+    if (h.size() < 3) return;
+    int a = h[h.size() - 3], b = h[h.size() - 2], c = h[h.size() - 1];
+    if (c == 29) {
+        if (is_open_lt(a) && b == 28895) dws.fsm_state = 1;       // <thought>
+        else if (is_close_prefix(a) && b == 28895) dws.fsm_state = 0; // </thought> (incl. '.</thought>')
+        else if (is_open_lt(a) && b == 8189) dws.fsm_state = 2;   // <code>
+        else if (is_close_prefix(a) && b == 8189) dws.fsm_state = 0;  // </code> (incl. '.</code')
+    }
+}
+
+static const uint8_t* build_active_logit_bitmask(int V) {
+    if (dws.custom_bitmask.empty() && !dws.codeact_fsm_enabled) return nullptr;
+    if (dws.fsm_bitmask.size() != kLogitBitmaskBytes)
+        dws.fsm_bitmask.assign(kLogitBitmaskBytes, 0xFF);
+    else
+        std::fill(dws.fsm_bitmask.begin(), dws.fsm_bitmask.end(), 0xFF);
+
+    if (!dws.custom_bitmask.empty()) {
+        size_t n = std::min(dws.custom_bitmask.size(), kLogitBitmaskBytes);
+        for (size_t i = 0; i < n; ++i) dws.fsm_bitmask[i] &= dws.custom_bitmask[i];
+    }
+
+    if (dws.codeact_fsm_enabled) {
+        const auto& h = dws.recent_history;
+        size_t n = h.size();
+        // Always prevent hallucinating <observation> / </observation>
+        if (n >= 2 && h[n - 1] == 672 && (is_open_lt(h[n - 2]) || is_close_prefix(h[n - 2]))) {
+            mask_bit_clear(dws.fsm_bitmask, 3168); // block "serv" after "<ob" or "</ob"
+        }
+        if (n >= 3 && h[n - 1] == 3168 && h[n - 2] == 672 && (is_open_lt(h[n - 3]) || is_close_prefix(h[n - 3]))) {
+            mask_bit_clear(dws.fsm_bitmask, 341);  // block "ation"
+        }
+        if (n >= 1) {
+            int last = h.back();
+            if (dws.fsm_state == 0) {
+                // OUTSIDE: forbid stray closing tags </thought>, </code>
+                if (is_close_prefix(last)) {
+                    mask_bit_clear(dws.fsm_bitmask, 28895);
+                    mask_bit_clear(dws.fsm_bitmask, 8189);
+                }
+            } else if (dws.fsm_state == 1) {
+                // IN_THOUGHT: forbid nested <thought>, premature <code>, stray </code>
+                if (is_open_lt(last)) {
+                    mask_bit_clear(dws.fsm_bitmask, 28895);
+                    mask_bit_clear(dws.fsm_bitmask, 8189);
+                } else if (is_close_prefix(last)) {
+                    mask_bit_clear(dws.fsm_bitmask, 8189);
+                }
+            } else if (dws.fsm_state == 2) {
+                // IN_CODE: forbid nested <code>, <thought>, stray </thought>
+                if (is_open_lt(last)) {
+                    mask_bit_clear(dws.fsm_bitmask, 8189);
+                    mask_bit_clear(dws.fsm_bitmask, 28895);
+                } else if (is_close_prefix(last)) {
+                    mask_bit_clear(dws.fsm_bitmask, 28895);
+                }
+            }
+        }
+    }
+    (void)V;
+    return dws.fsm_bitmask.data();
+}
+
+static inline void apply_logit_bitmask(float* l, int V, const uint8_t* bitmask) {
+    if (!bitmask) return;
+    int any_allowed = 0;
+    for (int i = 0; i < V; ++i) {
+        if ((bitmask[i >> 3] >> (i & 7)) & 1u) { any_allowed = 1; break; }
+    }
+    if (!any_allowed) return; // fail-safe: never mask out entire vocabulary
+    for (int i = 0; i < V; ++i) {
+        if (!((bitmask[i >> 3] >> (i & 7)) & 1u)) l[i] = -1e30f;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Host sampling (temperature, top-k, top-p nucleus, frequency repetition penalty)
 // ---------------------------------------------------------------------------
 static int sample_token_stochastic(
     const float* raw_logits, int V,
     float temperature, float top_p, int top_k, float rep_penalty,
-    const std::vector<int>& history
+    const std::vector<int>& history,
+    const uint8_t* bitmask = nullptr
 ) {
     if (temperature <= 0.001f) {
         int best_idx = 0;
         float best_val = -1e30f;
-        if (rep_penalty > 1.0f && !history.empty()) {
-            std::unordered_set<int> rec_set(history.begin(), history.end());
-            for (int i = 0; i < V; ++i) {
-                float v = raw_logits[i];
-                if (rec_set.count(i)) v = (v > 0.0f) ? (v / rep_penalty) : (v * rep_penalty);
-                if (v > best_val) { best_val = v; best_idx = i; }
-            }
-        } else {
-            for (int i = 0; i < V; ++i) {
-                if (raw_logits[i] > best_val) { best_val = raw_logits[i]; best_idx = i; }
-            }
+        bool has_hist = (rep_penalty > 1.0f && !history.empty());
+        std::unordered_set<int> rec_set;
+        if (has_hist) rec_set.insert(history.begin(), history.end());
+        for (int i = 0; i < V; ++i) {
+            if (bitmask && !((bitmask[i >> 3] >> (i & 7)) & 1u)) continue;
+            float v = raw_logits[i];
+            if (has_hist && rec_set.count(i)) v = (v > 0.0f) ? (v / rep_penalty) : (v * rep_penalty);
+            if (v > best_val) { best_val = v; best_idx = i; }
         }
         return best_idx;
     }
@@ -633,6 +746,7 @@ static int sample_token_stochastic(
 
     float inv_temp = 1.0f / (temperature > 1e-5f ? temperature : 1e-5f);
     for (int i = 0; i < V; ++i) l[i] *= inv_temp;
+    apply_logit_bitmask(l.data(), V, bitmask);
 
     int k = (top_k > 0 && top_k < V) ? top_k : V;
     auto& cand = dws.sample_cand;
@@ -877,6 +991,23 @@ void reset_decode_state() {
     if (dws.S_state) cudaMemset(dws.S_state, 0, (size_t)dws.alloc_L * dws.alloc_H * dws.alloc_D * dws.alloc_D * sizeof(float));
     if (dws.H_state) cudaMemset(dws.H_state, 0, (size_t)dws.alloc_L * dws.alloc_C * sizeof(float));
     dws.recent_history.clear();
+    dws.fsm_state = 0;
+}
+
+void set_logit_bitmask(const uint8_t* mask, size_t nbytes) {
+    if (!mask || nbytes == 0) { dws.custom_bitmask.clear(); return; }
+    if (nbytes > kLogitBitmaskBytes)
+        throw std::invalid_argument("set_logit_bitmask: max 6288 bytes (50304 bits)");
+    dws.custom_bitmask.assign(mask, mask + nbytes);
+}
+
+void clear_logit_bitmask() {
+    dws.custom_bitmask.clear();
+}
+
+void set_codeact_fsm(bool enabled) {
+    dws.codeact_fsm_enabled = enabled;
+    dws.fsm_state = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1016,12 +1147,14 @@ int decode_step_native(int input_tok, int pos, float temperature, float top_p, i
     CUDA_CHECK(cudaMemcpyAsync(dws.host_logits.data(), dws.logits, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, s));
     CUDA_CHECK(cudaStreamSynchronize(s));
 
+    const uint8_t* active_mask = build_active_logit_bitmask(V);
     int next_tok = sample_token_stochastic(
-        dws.host_logits.data(), V, temperature, top_p, top_k, rep_penalty, dws.recent_history);
+        dws.host_logits.data(), V, temperature, top_p, top_k, rep_penalty, dws.recent_history, active_mask);
     if (update_recent) {
         dws.recent_history.push_back(next_tok);
         if (dws.recent_history.size() > 256)
             dws.recent_history.erase(dws.recent_history.begin());
+        update_codeact_fsm_state(next_tok);
     }
     return next_tok;
 }
@@ -1033,7 +1166,8 @@ std::vector<int> generate_native(
     float top_p,
     int top_k,
     std::function<void(int)> token_callback,
-    float rep_penalty
+    float rep_penalty,
+    const std::vector<std::vector<int>>& stop_token_seqs
 ) {
     if (!dws.initialized) init_decode_engine();
     reset_decode_state();
@@ -1042,6 +1176,20 @@ std::vector<int> generate_native(
 
     size_t prompt_start = prompt.size() > 256 ? prompt.size() - 256 : 0;
     dws.recent_history.assign(prompt.begin() + prompt_start, prompt.end());
+
+    // Initialize FSM state from trailing prompt tags (e.g. after injecting </observation>)
+    if (dws.codeact_fsm_enabled) {
+        dws.fsm_state = 0;
+        for (size_t i = 0; i + 3 <= dws.recent_history.size(); ++i) {
+            int a = dws.recent_history[i], b = dws.recent_history[i + 1], c = dws.recent_history[i + 2];
+            if (c == 29) {
+                if (is_open_lt(a) && b == 28895) dws.fsm_state = 1;
+                else if (is_close_prefix(a) && b == 28895) dws.fsm_state = 0;
+                else if (is_open_lt(a) && b == 8189) dws.fsm_state = 2;
+                else if (is_close_prefix(a) && b == 8189) dws.fsm_state = 0;
+            }
+        }
+    }
 
     int cur_tok = prompt[0];
     for (size_t i = 0; i < prompt.size(); ++i) {
@@ -1054,6 +1202,19 @@ std::vector<int> generate_native(
         if (cur_tok == 50256) break;
         generated.push_back(cur_tok);
         if (token_callback) token_callback(cur_tok);
+
+        // Stop immediately on exact closing tag sequence (e.g. </code> = [3556, 8189, 29])
+        bool hit_stop = false;
+        for (const auto& seq : stop_token_seqs) {
+            if (!seq.empty() && generated.size() >= seq.size()) {
+                if (std::equal(seq.begin(), seq.end(), generated.end() - seq.size())) {
+                    hit_stop = true;
+                    break;
+                }
+            }
+        }
+        if (hit_stop) break;
+
         cur_tok = decode_step_native(cur_tok, pos++, temperature, top_p, top_k, rep_penalty, true);
     }
     return generated;

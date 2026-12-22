@@ -386,8 +386,12 @@ def resolve_default_ckpt(ckpt_path=None):
         return os.path.abspath(ckpt_path)
     for candidate in [
         ckpt_path,
+        "data/jarvis_1b_e4_1760m_sft_v4.jt2b",
+        "data/jarvis_1b_e4_1760m_sft_v3.jt2b",
+        "data/jarvis_1b_e4_agent.jt2b",
         "data/jarvis_1b_e4_780m_sft_v2.jt2b",
         "data/jarvis_1b_e4_780m.jt2b",
+        "data/jarvis_1b_e4_1760m.jt2b",
         "data/jarvis_cuda.ckpt",
         "data/jarvis_e4_2bit.jt2b",
         "ckpt_step_0004209.pt",
