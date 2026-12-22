@@ -84,3 +84,12 @@ Thumbs.db
 data/train_tokens_300m_en25_code75.npy
 data/train_tokens_300m_en25_code75.meta
 data/train_tokens.meta
+# AI IDE / Agent configs
+.agents/
+.claude/
+.cursor/
+.vibecheck/
+AGENTS.md
+CLAUDE.md
+rules.md
+
