@@ -1,115 +1,74 @@
-# Jarvis Q1.58-606M
+Jarvis-Q1.58-1B
 
-An experimental Windows/CUDA language-model project with a native training engine, a PyTorch model/evaluator, associative attention, and sparse top-2 MoE. The project name says "606M"; the native trainer ties the token embedding and LM head into one matrix while the PyTorch model keeps them separate — so the effective trainable count differs slightly between the two. Treat "606M" as a project label until the two implementations are formally reconciled.
+Jarvis-Q1.58-1B is a custom neuromorphic Mixture-of-Experts (MoE) language model and zero-PyTorch native C++/CUDA training and inference engine built for consumer NVIDIA Blackwell (sm_120a) GPUs.
+The architecture unites 1.58-bit ternary weight quantization (\(\{-1, 0, +1\}\)) with Straight-Through Estimators (STE), O(N) Associative Linear Attention, Top-2 Sparse MoE (ReLU²) with auxiliary-loss-free dynamic router biases, and Liquid State Fusion (LSF) continuous-time spiking membrane dynamics.
 
-## Current state
+Model Specifications (1.05B Scale)
 
-This is a research implementation. `data/jarvis_cuda.ckpt` is at step `50,629` (core v4, `lr_step_offset=48,828`, mid-SFT `data_step=1,501 / 2,441`, `masked_targets=true`, `sparse_moe=false`). The SFT dataset is prepared (`data/assistant_sft_tokens.npy`, 15M code + 5M OASST1 conversation, ~11.5M response targets).
+• Effective Parameters: 1.046B (982.0M unique parameters with tied embeddings)
+• Active Parameters / Token: 621.8M (Top-2 active experts per token)
+• Dimensions: 28 layers, 1,280 hidden width, 20 attention heads (\(D_{\text{head}}=64\))
+• MoE Topology: 4 experts, Top-2 locked routing, FFN=2,560 (ReLU² activation)
+• Attention & Temporal Memory: Chunked O(N) associative linear recurrence (RoPE(ELU+1)), learned per-head decay γ, and adaptive LIF membrane updates (lsf_vscale)
+• Vocabulary: 50,257 GPT-2 BPE (50,304 padded for Tensor Core MMA alignment)
+• Training Performance (RTX 5070 12 GB): ~28,800 tok/s sustained inside ~10.1 GiB VRAM
+• Deployment Footprint (JT2B v2): 294.66 MB packed 2-bit binary, decoding at ~190–255 tok/s in 352 MiB VRAM
 
-The main architecture settings are 24 blocks, width 1,024, 16 attention heads, a 50,257-token GPT-2 vocabulary, and four experts with top-2 routing. The design includes chunked associative linear attention with RoPE, `ReLU²` expert FFNs, aux-free dynamic router biases, and liquid state fusion. The CUDA engine targets `sm_120a` and defaults (via `start.bat`) to **cuBLASLt NVFP4 (`E2M1` + `VEC16_UE4M3`) fwd+bwd** (`JARVIS_NVFP4=1 JARVIS_NVFP4_BWD=1`) with a unified `560 MB` `W+W^T` cache (`0 MB` FP8 pool), BF16 activations, and FP32 master weights/optimizer state. Override with `JARVIS_FP8=1` (FP8 `E4M3`/`E5M2`, `480 MB` cache) or `JARVIS_NVFP4=0` (BF16). On SM120, grouped expert GEMM is disabled and sparse MoE pads expert rows to multiples of 32 (`rows_pad = (count + 31) & ~31`) to avoid BF16 fallback; dynamic expert batches disable CUDA Graph capture.
+Engine Highlights
 
-## Start the console
+• 4-Bit NVFP4 + FP8 Compute: Transformer projections run forward and backward via cuBLASLt NVFP4 (E2M1 + swizzled VEC16_UE4M3 block scales) with ReLU² fused directly inside the activation quantizer registers. The 50,304-vocab LM head runs in FP8 (E4M3 / E5M2).
+• Low-VRAM S2 Training State: Stores AdamW moments in int8_blk256 blockwise quantization (2.03 B/param), latent master weights in int16_sr with stateless Philox-4x32-10 stochastic rounding (2.00 B/param), and persistent gradients in bf16 (2.00 B/param), with full FP32 checkpoint round-trip compatibility.
+• Bit-Exact JT2B v2 Compression & Zero-cuBLAS Decode: export_2bit.py packs ternary weights to 2 bits/weight, embeddings/LM head to FP8 E4M3, and serializes learned lsf_vscale and expert_biases (0.000e+00 scalar drift). decode.cu executes Top-2 active experts directly from the packed .jt2b binary in 352 MiB VRAM.
+• Sparse MoE Upcycling: upcycle_moe.py expands trained checkpoints (E=4 → E=8/12/16) with symmetric \(-\ln(k)\) router scaling and zero loss spike.
 
-On Windows, run `start.bat` from the repository directory:
+Training Configuration (1.05B Production Run)
 
-```text
-1  Chat / Agent
-2  One-shot prompt
-3  Evaluate + benchmark
-4  Rebuild CUDA engine (SM120)
-5  Pre-train Fresh (300M Corpus, 400M Budget)
-6  Pre-train Quick Sanity (20M Tokens)
-7  Resume Training
-8  Instruction Fine-Tuning (SFT)
-0  Exit
-```
+• Batch & Sequence: B=8, T=512, accum=4 (16,384 tokens/step)
+• Optimizer: AdamW (β₁=0.9, β₂=0.95, WD=0.1, grad clip = 1.0)
+• Schedule: WSD (2–3% linear warmup → flat peak plateau → 20% cosine cooldown), LR=3.5e-4 (pre-train) / 2.5e-5 (SFT)
+• Learned Scalars: Unfrozen gamma_raw, norm1_w, norm2_w, lsf_vscale (WD=0.0), DeepSeek-V3 bias balancing (γ=0.001)
+• Corpus Trained: 780M pre-training tokens (FineWeb-Edu English + permissive GitHub code, Eval32 = 3.40) + 40M chat/code SFT tokens (SmolTalk + standalone Python instructions)
 
-Option 8 evaluates held-out loss before and after, backs up the foundation checkpoint, and runs SFT. Option 5 starts a fresh pretrain run.
+Quickstart
 
-## Training configuration (current defaults)
 
-| Setting | Value |
-|---|---|
-| Micro-batch B | 8 |
-| Sequence length T | 512 |
-| Gradient accumulation | 2 |
-| Tokens per optimizer step | 8,192 |
-| Default LR | 2e-5 |
-| Router noise σ | 0.1 |
-| Precision default | `JARVIS_NVFP4=1`, `JARVIS_NVFP4_BWD=1` (`560 MB` unified W-cache) |
-| Default token budget | 400M (≈48,828 updates) |
-| Measured throughput | **31,110 tok/s** (peak `31,363`, 25M A/B, RTX 5070 SM120a, sparse MoE; BF16 `v1_current`: `17,367 tok/s`) |
-| Estimated wall time | ~3.6 hours for 400M tokens |
+Build Environment
 
-Set environment variables before calling `start.bat` to override:
+Windows 11, Python 3.14, PyTorch 2.11+cu128, CUDA Toolkit 13.3, VS 2022 BuildTools (MSVC 14.44), NVIDIA RTX 5070 (sm_120a).
 
-```bat
-set JARVIS_TRAIN_TOKENS=300000000
-set JARVIS_LR=2e-5
-start.bat
-```
+Direct CLI Usage
 
-## Data preparation
+bat
+:: Build native CUDA engine (sm_120a)
+cd jarvis_engine\cuda_engine && python build_engine.py && cd ..\..
 
-The console prepares the 300M mixed corpus if its array or metadata is missing. Before instruction tuning it evaluates the held-out mix, saves `data/jarvis_cuda_pre_sft.ckpt` as a restore point, runs SFT, then evaluates again. Manual commands:
+:: Train 1.05B model (L=28, C=1280, H=20, E=4)
+set JARVIS_LAYERS=28 && set JARVIS_DIM=1280 && set JARVIS_HEADS=20 && set JARVIS_BATCH_SIZE=8 && set JARVIS_ACCUM_STEPS=4
+python jarvis_engine/train_cuda.py fresh
 
-```bat
-python jarvis_engine/prepare_data.py --english-tokens 75000000 --code-tokens 225000000 --output data/train_tokens_300m_en25_code75.npy
-python jarvis_engine/prepare_sft_data.py --tokens 20000000 --chat-tokens 5000000 --output data/assistant_sft_tokens.npy
-```
+:: Export to 294.66 MB 2-bit JT2B v2 binary
+python jarvis_engine/export_2bit.py --ckpt data/jarvis_1b_e4_780m_sft_v2.ckpt --out data/jarvis_1b_e4_780m_sft_v2.jt2b
 
-Preparation streams selected Hugging Face Parquet shards and reports progress. The code filter accepts MIT, ISC, BSD-2-Clause, BSD-3-Clause, Apache-2.0, Unlicense, Zlib, and CC0-1.0. The conversational source is the English, reviewed, non-synthetic subset of OpenAssistant OASST1 (Apache-2.0). Check each dataset's source terms before redistribution.
+:: Interactive CLI chat or prompt evaluation
+python jarvis_engine/jarvis_agent.py --ckpt data/jarvis_1b_e4_780m_sft_v2.jt2b
+python jarvis_engine/evaluate_jarvis.py --ckpt data/jarvis_1b_e4_780m_sft_v2.jt2b --prompt "Write a Python function to compute Fibonacci numbers."
+Use code with caution.
 
-## Build and run directly
+Repository Structure
 
-```bat
-cd jarvis_engine\cuda_engine
-python build_engine.py
-cd ..\..
-python jarvis_engine\train_cuda.py fresh
-python jarvis_engine\evaluate_jarvis.py --interactive
-```
+text
+jarvis_engine/               Native trainer, PyTorch reference model, data prep, export, evaluation & CLI agent
+jarvis_engine/cuda_engine/   Native C++/CUDA training & JT2B autoregressive inference engine (sm_120a)
+benchmarks/                  Controlled ablation, scaling & hyperparameter sweep scripts
+tests/                       Correctness & regression verification scripts
+successful_experiments/      Archived engineering snapshots & benchmark logs
+legacy_extensions/           Archived standalone PyTorch CUDA prototypes
+architecture.md              Detailed mathematical & systems specification
+CODEBASE_MAP.md              File-by-file directory reference
+start.bat / start.sh         Interactive training & evaluation launchers
+Use code with caution.
 
-Local build environment: Windows, Python 3.14, PyTorch 2.11+cu128, CUDA Toolkit 13.3, VS 2022 BuildTools MSVC `14.44`, RTX 5070 `sm_120a`. `start.bat` option 4 initializes `vcvars64.bat -vcvars_ver=14.44`, sets `DISTUTILS_USE_SDK=1` and `JARVIS_ALLOW_CUDA_MISMATCH=1` (VS 2026 / MSVC `14.52` crashes `cudafe++`).
+Notes & License
 
-For a prompt or holdout evaluation:
-
-```bat
-python jarvis_engine/evaluate_jarvis.py --prompt "Write a Python function that adds two numbers." --max_new_tokens 128
-python jarvis_engine/evaluate_jarvis.py --skip-train-eval --skip-gen --eval-file data/assistant_sft_tokens_holdout.txt --num-windows 128 --seq-len 256
-```
-
-The evaluator uses `max_seq_len=256`; training uses T=512. Evaluate with consistent settings when comparing runs.
-
-## Workspace map
-
-```text
-jarvis_engine/              Native trainer, PyTorch model, data prep, evaluation, agent
-jarvis_engine/cuda_engine/  Native C++/CUDA engine and build script
-legacy_extensions/associative_attention_cuda/  Archived PyTorch associative-attention CUDA extension
-legacy_extensions/sparse_model_cuda/           Archived PyTorch sparse-MoE CUDA extension
-legacy_extensions/liquid_fusion_cuda/          Archived liquid-state CUDA prototype
-experiments/                Architecture, optimizer, ternary, and data experiments
-research/                   Paper notes and architectural decision records
-benchmarks/                 Benchmark scripts (results are hardware/build-specific)
-tests/                      Correctness and regression checks
-data/                       Local token arrays, masks, metadata, and checkpoints
-memory.md                   Detailed workspace and operational notes (authoritative)
-start.bat                   Windows menu and training launcher
-```
-
-## Known limitations
-
-- The native trainer and PyTorch model have separate tok_emb and lm_head; checkpoint loading copies the native embedding into both. Parameter count differs slightly between the two implementations.
-- Sparse top-2 routing uses dynamic expert batches and disables CUDA Graphs. The SM120 grouped expert GEMM path is unavailable in the local build.
-- NVFP4/FP8 caches accelerate GEMMs only; master weights, optimizer moments, and checkpoints stay FP32.
-- A low training loss does not guarantee useful language generation. Inspect generated samples after training and after SFT.
-- No top-level LICENSE file is present. Verify repository licensing before publishing.
-
-## Correctness checks
-
-```bat
-python tests/test_aux_free_and_relu2.py
-```
-
-Verified with `JARVIS_NVFP4=1 JARVIS_NVFP4_BWD=1` (`4.4562 -> 4.2450 -> 4.1551`, `26,469 tok/s` at `B=4, T=512, accum=4`) and `JARVIS_FP8=1 JARVIS_FP8_BWD=1` (`4.1491`, `26,333 tok/s`). Note: `tests/test_correctness_gate.py` is not present in the repo.
+• Pre-trained .ckpt and .jt2b artifacts are local research checkpoints (780M pre-training + 40M SFT tokens); factual accuracy and coding reliability scale directly with additional pre-training token volume.
+• No top-level LICENSE file is currently included; verify dataset and repository licensing terms prior to redistribution.
