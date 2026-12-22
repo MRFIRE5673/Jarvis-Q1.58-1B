@@ -92,4 +92,9 @@ data/train_tokens.meta
 AGENTS.md
 CLAUDE.md
 rules.md
-
+data/
+architecture.md
+CODEBASE_md
+memory.md
+Dockerfile
+inspect_ckpt.py
