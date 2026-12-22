@@ -5,12 +5,16 @@
 *.pth
 *.bin
 *.ckpt
+*.ckpt.tmp
+*.ckpt.meta.json*
+*.jt2b
 *.safetensors
 *.jarvis-tbin
 checkpoint*
 ckpt_*
 checkpoints/
 **/checkpoints/
+ab_runs/
 
 # ==========================================
 # Training Data & Cache
@@ -22,6 +26,8 @@ fresh_holdout.txt
 *.txt.gz
 *.jsonl
 *.log
+*.npy
+*.meta
 runs/
 wandb/
 scratch/
@@ -36,6 +42,9 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
+*.pyd
+*.dll
+*.obj
 .Python
 build/
 develop-eggs/
@@ -71,3 +80,7 @@ ENV/
 *~
 .DS_Store
 Thumbs.db
+
+data/train_tokens_300m_en25_code75.npy
+data/train_tokens_300m_en25_code75.meta
+data/train_tokens.meta
