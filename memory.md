@@ -1,14 +1,14 @@
 # Jarvis Q1.58-606M Workspace Guide
 
-Last audited: 2026-10-27. This file records the current workspace layout, the active execution paths, local data/checkpoint state, build assumptions, and known mismatches. Treat source code as the authority for current behavior; research notes and older docs contain stale claims.
+Last audited: 2026-12-20. This file records the current workspace layout, active execution paths, local data/checkpoint state, build assumptions, and verified benchmarks. Treat source code as the authority for current behavior.
 
 ## Current state at a glance
 
 - Project: a 606M-class GPT-2-tokenizer language model with associative linear attention, ternary projections, top-2 MoE, liquid-state fusion, and a custom native CUDA trainer.
-- Hardware target: NVIDIA GeForce RTX 5070 Blackwell, SM120, 12 GB GDDR7, 48 SMs, 48 MB L2. The current machine build used Python 3.14, PyTorch 2.11.0+cu128, CUDA Toolkit 13.3, and MSVC 2022 Build Tools 14.44.
-- The active trainer is jarvis_engine/train_cuda.py plus jarvis_engine/cuda_engine/. The Windows entry point is start.bat.
-- Default pretraining data from start.bat is the 300M-token, 25% English / 75% permissively licensed code corpus. The launcher defaults to 400M token exposures (399,998,976 complete tokens), so that corpus is reshuffled for a partial second pass.
-- The local native checkpoint is data/jarvis_cuda.ckpt, 6,659,323,396 bytes, header step 48,828. Its sidecar records training_core_version 4 and 400M exposure settings; its data SHA matches the current 300M corpus. The checkpoint has not received conversational instruction tuning.
+- Hardware target: NVIDIA GeForce RTX 5070 Blackwell, `sm_120a`, 12 GB GDDR7, 48 SMs, 48 MB L2. Build uses Python 3.14, PyTorch 2.11.0+cu128, CUDA Toolkit 13.3, and VS 2022 BuildTools MSVC `14.44` (`DISTUTILS_USE_SDK=1`, `JARVIS_ALLOW_CUDA_MISMATCH=1`; VS 2026 / MSVC `14.52` crashes `cudafe++`).
+- The active trainer is `jarvis_engine/train_cuda.py` plus `jarvis_engine/cuda_engine/`. The Windows entry point is `start.bat` (defaults to `JARVIS_NVFP4=1 JARVIS_NVFP4_BWD=1`; override with `JARVIS_FP8=1` or `JARVIS_NVFP4=0`).
+- Default pretraining data from `start.bat` is the 300M-token, 25% English / 75% permissively licensed code corpus. The launcher defaults to 400M token exposures (399,998,976 complete tokens), so that corpus is reshuffled for a partial second pass.
+- The local native checkpoint is `data/jarvis_cuda.ckpt` (6,659,323,396 bytes, header step `50,629`). Its sidecar records `training_core_version: 4`, `lr_step_offset: 48828`, `masked_targets: true`, `data_step: 1501 / 2441`, `sparse_moe: false` (mid-SFT run on `assistant_sft_tokens.npy`).
 - The 400M-exposure checkpoint has produced incoherent text and immediate end-of-turn on a greeting. This is a quality failure, not a throughput issue: pretraining loss and tokens/sec do not establish chat behavior. jarvis_agent.py now reports an explicit diagnostic instead of silently printing an empty response.
 - A mixed response-only SFT dataset was built and validated locally, but has not been trained yet: 14,999,883 Python-code tokens + 4,999,980 English conversation tokens, 70,989 complete examples, and 11,460,597 assistant-response targets. The user's next quality step is start.bat > 5 > I; the launcher evaluates held-out loss before and after. No post-SFT fluency claim is established yet.
 - The workspace has pre-existing modified and untracked files, including code, data, profiler, and .vibecheck state. Preserve them; do not assume a clean Git tree or discard changes.
@@ -21,7 +21,13 @@ Each block uses RMSNorm, QKV projections, ELU+1 feature maps, RoPE, causal assoc
 
 Ternary projections are trained through FP32 master weights and an STE. The production-quality path uses AbsMean-scaled ternary values; the strict literal round(clamp(W,-1,1)) mapping is an experimental mode. With the current std=0.02 Gaussian initialization, the literal mapping collapses nearly all projection weights to zero, so do not enable it for a quality run without a validated initialization. Paper-shaped routing noise defaults to sigma=0.1; set JARVIS_ROUTER_NOISE=0 to disable it.
 
-The native engine uses BF16 activations, FP32 master weights and AdamW moments, and an FP8 cached-weight forward path through cuBLASLt. If cuBLASLt has no FP8 algorithm for a routed expert shape, the engine falls back to BF16. The optimizer uses beta1=0.9, beta2=0.999, epsilon=1e-8, weight decay 0.01, gradient clipping 1.0, and a GPU-resident warmup/cosine schedule.
+The native engine uses BF16 activations, FP32 master weights and AdamW moments, and defaults (via `start.bat`) to **cuBLASLt NVFP4 (`E2M1` + `VEC16_UE4M3`) fwd+bwd** with:
+- Unified weight cache pool (`560 MB` for `W+W^T`, `288 MB` fwd-only, `0 MB` FP8 pool — saves `520 MB` vs separate `480 + 600 MB` pools).
+- Vectorized 64×64 `quant_nvfp4_T_lt_kernel` (`uint4` loads, `[64][68]` padded SMEM, partial-tile trailing `UE4M3` scale zeroing to prevent stale `0x7F` NaNs in reused cache buffers).
+- Dual-write `X_nvfp4_T` + swizzled scale caching during recompute (`gemm_fp8_cached_dual` → `bwd_proj_nvfp4_cached`).
+- Sparse MoE `rows_pad` aligned to `32` (`(count + 31) & ~31`) to satisfy cuBLASLt NVFP4 `K % 32 == 0` with zero BF16 fallback.
+- Overrides: `JARVIS_FP8=1 JARVIS_FP8_BWD=1` (FP8 `E4M3`/`E5M2`, `480 MB` cache) or `JARVIS_NVFP4=0` (BF16).
+The optimizer uses `beta1=0.9`, `beta2=0.999`, `epsilon=1e-8`, weight decay `0.01`, gradient clipping `1.0`, and a GPU-resident warmup/cosine schedule.
 
 Core v4 includes the core-v3 corrections: RMSNorm2 backward uses its saved residual; LSF decay is computed from a global variance reduction; the LSF membrane sequence is recomputed for BPTT and gradients flow through its variance-derived decay; top-2 balancing counts both selected assignments; reflective regularization contributes an analytic activation gradient; router noise is seeded per layer. Core v4 also supports response-only target masks and an LR schedule offset in the native cross-entropy/optimizer path. These changes alter training semantics. Do not resume a pre-v4 checkpoint.
 
@@ -40,7 +46,7 @@ There is also a real implementation difference: the native CUDA trainer stores o
 - A 300M-token pass is 36,621 optimizer updates at the default batch; 20M-token SFT is 2,441 updates. The last partial update is not used.
 - Resume modes are fresh, resume, resume-data, resume-lr, and resume-sft. Dataset/config sidecars prevent accidental incompatible resumes. resume-sft permits the intended data, mask, LR, schedule, and schedule-offset changes while preserving Adam's step for bias correction; its LR schedule starts at SFT step 1.
 - Sparse top-2 routing is the default. It compacts selected token rows and disables CUDA Graph capture. The current path copies expert counts to the host and synchronizes per layer during forward and backward recomputation; this can be a major training bottleneck. Dense mode is selected with JARVIS_MOE_SPARSE=0 and can use CUDA Graphs.
-- start.bat menu: 1 agent, 2 one-shot prompt, 3 evaluation plus benchmark, 4 rebuild, 5 train/resume, 0 exit. Option 5 offers pretraining or instruction tuning. SFT checks the checkpoint core version, evaluates before/after, rebuilds the native extension, and backs up the foundation checkpoint and sidecar before modifying them.
+- `start.bat` menu: `1` Chat / Agent, `2` One-shot prompt, `3` Evaluate + benchmark, `4` Rebuild CUDA engine (`sm_120a`, VS 2022 `14.44`), `5` Pre-train Fresh, `6` Quick Sanity (20M), `7` Resume, `8` Instruction Fine-Tuning (SFT), `0` Exit.
 
 ### Data preparation and SFT
 
@@ -85,8 +91,8 @@ The current checkpoint sidecar SHA exactly matches train_tokens_300m_en25_code75
 | Path | Purpose and status |
 | --- | --- |
 | README.md | User-facing overview and quickstart. Updated 2026-10-27 to reflect verified current defaults. |
-| architecture.md | Detailed architecture spec and parameter inventory. It is marked frozen by phases.md but its counts conflict with the model/trainer. |
-| phases.md | Project roadmap; updated 2026-10-27. Phase statuses and throughput corrected. |
+| architecture.md | Detailed architecture spec and parameter inventory. Note: native CUDA ties `tok_emb` and `lm_head` (~555M trainable) while PyTorch `Jarvis` keeps them separate (~606M). |
+| phases.md | *(Not present in workspace)* — historical roadmap file referenced by older docs. |
 | Jarvis_Engine_Research_Paper.pdf / paper_extracted.md | Local paper and extracted text used for architecture review. |
 | memory.md | This operational map and current-state note. |
 | All info.txt, JARVIS_MASTER_CONTEXT.txt, JARVIS_WORKSPACE_EXHAUSTIVE_AUDIT.txt | Large combined/historical workspace notes. Cross-check them against current source before relying on claims. |
@@ -119,11 +125,18 @@ The main native engine is built from its own CUDA sources. The three standalone 
 - experiments/ternary_paper_ab/ contains the literal paper-quantizer collapse analysis and A/B results. Read weight_scale_analysis.md and phase_ternary_paper_fidelity_report.md before changing quantizer defaults.
 - experiments/architecture_matrix/ contains activation, MoE, memory, packed-ternary, optimizer, retrieval, and long-context variants plus JSON/Markdown reports. These are research candidates, not production settings.
 - experiments/optimizer_research/ contains optimizer audits, memory estimates, parameter inventories, and bakeoff plans. Native production still uses AdamW.
-- Historical fixed-OC 50-update comparisons found sparse routing around 8% faster than dense mode with about 154-199 MB less allocated memory and similar short-run losses. These are not convergence results.
-- Earlier builds reported 23.90-23.94k tok/s after a routing-count optimization. That is not a valid current-build claim: the current dynamic sparse route synchronizes per layer, and the latest core corrections have not had a matched performance/quality benchmark.
-- Earlier microbatch sweeps: B=8/accum=1 about 21.35k tok/s; B=4/accum=4 about 20.37k tok/s with lower activation/logit memory; B=8/accum=4 about 25.70k; B=8/accum=8 about 26.35k versus 23.79k at accum=2 on a matched token window. Larger accumulation changes optimizer updates/effective batch, so speed alone does not select a quality default.
-- The L2 persisting access window is 8 MB while the runtime set-aside cap is 24 MB. An older 8 MB cap sweep showed no gain. Current v3 throughput should be remeasured.
-- README.md has been updated with current defaults (B=8/T=512/accum=2, LR=2e-5, 17-20k tok/s). phases.md and architecture.md section 7 have also been corrected.
+- **2026-12-20 25M-token A/B runs (`B=8, T=512, accum=2, 3,051 steps`, `train_tokens_300m_en25_code75.npy`, RTX 5070 `sm_120a`, sparse MoE):**
+  | Run | Final tok/s | Peak tok/s | Final EMA | Δ vs BF16 | W-Cache | Status |
+  |---|---:|---:|---:|---:|---:|---|
+  | `v1_current` (BF16) | 17,367 | 17,430 | 5.0479 | +0.0000 | 0 MB | Kept in `ab_runs/v1_current` |
+  | `v2_fp4` (MXF4 fwd) | 17,885 | 17,945 | 8.0865 | +3.0386 | 0 MB | Deleted (diverged) |
+  | `v3_fp4_2_4` (2:4 fwd) | 18,291 | 18,359 | 7.1342 | +2.0863 | 0 MB | Deleted |
+  | `v4_fp8_fwd_bwd` (FP8, pre-`rows_pad=32`) | 28,250 | 28,400 | 5.0494 | +0.0015 | 480 MB | Deleted |
+  | `v5_nvfp4_fwd_bwd` (NVFP4 unopt) | 26,260 | 26,395 | 5.0714 | +0.0235 | 1,080 MB | Deleted |
+  | `v6_nvfp4_opt` (NVFP4 opt) | **31,110** | **31,363** | 5.0718 | +0.0239 | **560 MB** | **Merged (default)**, `13m 38s`, `11,429/12,227 MiB` |
+- Smoke tests (`tests/test_aux_free_and_relu2.py`, `B=4, T=512, accum=4`): FP8 `26,333 tok/s` (`4.1491`), NVFP4 fwd-only `20,257 tok/s` (`4.1534`), NVFP4 fwd+bwd `26,469 tok/s` (`4.1551`).
+- `rules.md` defines minimal point-to-point response style; `ab_runs/` retains only `v1_current`.
+- Historical fixed-OC/microbatch notes above are superseded by the 25M `sm_120a` table.
 
 ## Build and routine commands
 
@@ -137,7 +150,7 @@ The main engine targets native SM120 only. The tested local build used PyTorch c
 - Evaluate a prompt: rtk python jarvis_engine/evaluate_jarvis.py --skip-train-eval --prompt "Write Python code that prints hello world." --max_new_tokens 128.
 - Evaluate the SFT holdout: use evaluate_jarvis.py --skip-train-eval --skip-gen --eval-file data/code_instruction_sft_tokens_holdout.txt with num-windows and seq-len options.
 - Syntax and diff checks: rtk python -m py_compile jarvis_engine/train_cuda.py jarvis_engine/prepare_data.py jarvis_engine/prepare_sft_data.py jarvis_engine/evaluate_jarvis.py; rtk git diff --check.
-- Correctness suites: tests/test_correctness_gate.py and tests/test_optimizer_infrastructure.py are separate from GPU tests; tests/test_cuda_correctness_suite.py and tests/test_jarvis_3b_proof.py may allocate large GPU buffers or run long experiments. Do not run the 3B proof harness casually.
+- Correctness suites: `tests/test_aux_free_and_relu2.py` and `tests/test_optimizer_infrastructure.py` (`tests/test_correctness_gate.py` is absent); `tests/test_cuda_correctness_suite.py` and `tests/test_jarvis_3b_proof.py` may allocate large GPU buffers or run long experiments. Do not run the 3B proof harness casually.
 
 When an environment variable must be set in PowerShell, set it before launching Python; the start.bat route handles the normal settings. Prefix shell/terminal commands with rtk per AGENTS.md. Do not delete workspace folders or data as part of ordinary cleanup; generated artifacts and research results may be referenced by other scripts.
 
@@ -149,6 +162,6 @@ When an environment variable must be set in PowerShell, set it before launching 
 4. **Current action: Run response-only SFT** — `start.bat > 5 > I`. Evaluates held-out loss before/after; backs up foundation checkpoint before modifying.
 5. After SFT: inspect prompt outputs ("hi", code generation). Do not claim chat quality from loss alone.
 6. Reconcile the 606M count with native tied embeddings and synchronize README.md / architecture.md only when explicitly requested.
-7. Benchmark sparse-vs-dense and microbatch options on the current build with fixed clocks and matched data/quality checks; current throughput values (17-20k tok/s) are measured but have not been re-benchmarked since core v4 corrections.
-8. README.md has been updated. The Apache LICENSE file still does not exist in the repo root — verify before publishing.
+7. Benchmark sparse-vs-dense and microbatch options on the current `v6_nvfp4_opt` (`31,110 tok/s`) build if changing batch settings; also re-run FP8 with `rows_pad=32` if comparing directly against NVFP4.
+8. README.md, architecture.md, and memory.md updated 2026-12-20. No top-level LICENSE file exists. `tests/test_correctness_gate.py`, `phases.md`, `paper_extracted.md`, `Jarvis_Engine_Research_Paper.pdf`, and `research/` are absent from the workspace.
 9. Preserve the current user's uncommitted changes, existing checkpoint, local data, profiler outputs, and IDE state unless explicitly asked to change them.

@@ -1,5 +1,8 @@
 // =============================================================================
-// liquid_state_fusion.cu — LSF SNN Membrane Dynamics Implementation
+// liquid_state_fusion.cu — LSF SNN Membrane Dynamics (Forward & Backward)
+// =============================================================================
+// Pipeline role: computes variance-gated dynamic decay alpha and runs temporal
+// EMA membrane recurrence H_t = alpha*H_{t-1} + (1-alpha)*M_t after each MoE.
 // =============================================================================
 #include "liquid_state_fusion.h"
 #include "cuda_engine.h"
@@ -64,7 +67,8 @@ __global__ void compute_lsf_alpha_partials_kernel(
 
 __global__ void finish_lsf_alpha_kernel(
     const float* __restrict__ alpha_stats, float* __restrict__ alpha_out,
-    float var_scale, float alpha_min, float alpha_max, int N, int blocks
+    float var_scale, const float* __restrict__ d_var_scale,
+    float alpha_min, float alpha_max, int N, int blocks
 ) {
     if (threadIdx.x != 0) return;
     float sum = 0.0f, sq = 0.0f;
@@ -74,14 +78,17 @@ __global__ void finish_lsf_alpha_kernel(
     }
     float mean = sum / (float)N;
     float var = fmaxf(0.0f, sq / (float)N - mean * mean);
-    float sig = 1.0f / (1.0f + expf(var_scale * var));
+    float vs = d_var_scale ? (*d_var_scale) : var_scale;
+    float sig = 1.0f / (1.0f + expf(vs * var));
     alpha_out[0] = alpha_min + (alpha_max - alpha_min) * sig;
     alpha_out[1] = mean;
+    alpha_out[kLsfAlphaVarOffset] = var;
 }
 
 void launch_compute_lsf_alpha(
     const __nv_bfloat16* M, float var_scale, float alpha_min, float alpha_max,
-    float* alpha_out, int NT, int C, cudaStream_t s
+    float* alpha_out, int NT, int C, cudaStream_t s,
+    const float* d_var_scale
 ) {
     int N     = NT * C;
     int BLOCK = 256;
@@ -89,7 +96,7 @@ void launch_compute_lsf_alpha(
     compute_lsf_alpha_partials_kernel<<<GRID, BLOCK, 0, s>>>(M, alpha_out, N);
     CUDA_CHECK_LAST();
     finish_lsf_alpha_kernel<<<1, 1, 0, s>>>(
-        alpha_out, alpha_out, var_scale, alpha_min, alpha_max, N, GRID);
+        alpha_out, alpha_out, var_scale, d_var_scale, alpha_min, alpha_max, N, GRID);
     CUDA_CHECK_LAST();
 }
 
@@ -209,15 +216,24 @@ __global__ void lsf_alpha_bwd_kernel(
     const float* __restrict__ alpha_stats,
     const float* __restrict__ grad_alpha,
     __nv_bfloat16* __restrict__ grad_M,
-    float var_scale, float alpha_min, float alpha_max, int N
+    float var_scale, const float* __restrict__ d_var_scale,
+    float* __restrict__ d_vscale_acc,
+    float alpha_min, float alpha_max, int N
 ) {
     float range = alpha_max - alpha_min;
     if (range <= 0.0f) return;
     float alpha = alpha_stats[0];
     float mean = alpha_stats[1];
+    float var = alpha_stats[kLsfAlphaVarOffset];
+    float vs = d_var_scale ? (*d_var_scale) : var_scale;
     float sigmoid = fminf(1.0f, fmaxf(0.0f, (alpha - alpha_min) / range));
-    float d_alpha_d_var = -var_scale * range * sigmoid * (1.0f - sigmoid);
-    float d_var_scale = 2.0f * (*grad_alpha) * d_alpha_d_var / (float)N;
+    float d_alpha_d_var = -vs * range * sigmoid * (1.0f - sigmoid);
+    float ga = *grad_alpha;
+    if (d_vscale_acc && blockIdx.x == 0 && threadIdx.x == 0) {
+        float d_vs = -var * range * sigmoid * (1.0f - sigmoid) * ga;
+        atomicAdd(d_vscale_acc, d_vs);
+    }
+    float d_var_coef = 2.0f * ga * d_alpha_d_var / (float)N;
     const int n8 = N >> 3;
     const uint4* m8 = reinterpret_cast<const uint4*>(M);
     uint4* g8 = reinterpret_cast<uint4*>(grad_M);
@@ -230,8 +246,8 @@ __global__ void lsf_alpha_bwd_kernel(
         for (int k = 0; k < 4; ++k) {
             float2 xm = __bfloat1622float2(bm[k]);
             float2 xg = __bfloat1622float2(bg[k]);
-            xg.x += d_var_scale * (xm.x - mean);
-            xg.y += d_var_scale * (xm.y - mean);
+            xg.x += d_var_coef * (xm.x - mean);
+            xg.y += d_var_coef * (xm.y - mean);
             bg[k] = __float22bfloat162_rn(xg);
         }
         g8[i8] = ug;
@@ -239,7 +255,7 @@ __global__ void lsf_alpha_bwd_kernel(
     if (blockIdx.x == 0) {
         for (int i = (n8 << 3) + threadIdx.x; i < N; i += blockDim.x) {
             float x = __bfloat162float(M[i]);
-            float g = __bfloat162float(grad_M[i]) + d_var_scale * (x - mean);
+            float g = __bfloat162float(grad_M[i]) + d_var_coef * (x - mean);
             grad_M[i] = __float2bfloat16(g);
         }
     }
@@ -248,28 +264,26 @@ __global__ void lsf_alpha_bwd_kernel(
 void launch_lsf_alpha_bwd(
     const __nv_bfloat16* M, const float* alpha_stats, const float* grad_alpha,
     __nv_bfloat16* grad_M, float var_scale, float alpha_min, float alpha_max,
-    int NT, int C, cudaStream_t s
+    int NT, int C, cudaStream_t s,
+    const float* d_var_scale, float* d_vscale_acc
 ) {
     int N = NT * C;
     int n8 = N >> 3;
     int blocks = max(1, min((n8 + 255) / 256, 512));
     lsf_alpha_bwd_kernel<<<blocks, 256, 0, s>>>(
-        M, alpha_stats, grad_alpha, grad_M, var_scale, alpha_min, alpha_max, N);
+        M, alpha_stats, grad_alpha, grad_M, var_scale, d_var_scale, d_vscale_acc,
+        alpha_min, alpha_max, N);
     CUDA_CHECK_LAST();
 }
 
 // ===========================================================================
 // 4. REFLECTIVE REGULARIZATION PENALTY (architecture.md §4.5)
 //    L_ref = λ · [(μ_batch - μ_target)² + max(0, σ²_batch - τ_max)]
-//    Computes mean and variance of M and writes l_reflect.
+//    Uses per-workspace scratch buffer [kReflScratchFloats]:
+//      [0..127] sum partials | [128..255] sq partials | [256..258] [mean, mean_grad, var_grad]
 // ===========================================================================
-static constexpr int kReflBlocks = 128;
-__device__ float g_refl_sum[kReflBlocks];
-__device__ float g_refl_sq[kReflBlocks];
-__device__ float g_refl_params[3];  // [mean, mean_grad, var_grad]
-
 __global__ void reflective_stats_partials_kernel(
-    const __nv_bfloat16* __restrict__ M, int N
+    const __nv_bfloat16* __restrict__ M, float* __restrict__ scratch, int N
 ) {
     __shared__ float ssum[8], ssq[8];
     float ls = 0.0f, lq = 0.0f;
@@ -302,20 +316,24 @@ __global__ void reflective_stats_partials_kernel(
     if (threadIdx.x == 0) {
         float sum = 0.0f, sq = 0.0f;
         for (int w = 0; w < 8; ++w) { sum += ssum[w]; sq += ssq[w]; }
-        g_refl_sum[blockIdx.x] = sum;
-        g_refl_sq[blockIdx.x]  = sq;
+        scratch[blockIdx.x] = sum;
+        scratch[kReflReduceBlocks + blockIdx.x] = sq;
     }
 }
 
 __global__ void reflective_penalty_finish_kernel(
+    const float* __restrict__ scratch,
     float* __restrict__ mu_running, float* __restrict__ l_reflect,
     float lambda, float tau_max, int N, int blocks
 ) {
     if (threadIdx.x != 0) return;
     float sum = 0.0f, sq = 0.0f;
-    for (int b = 0; b < blocks; ++b) { sum += g_refl_sum[b]; sq += g_refl_sq[b]; }
+    for (int b = 0; b < blocks; ++b) {
+        sum += scratch[b];
+        sq  += scratch[kReflReduceBlocks + b];
+    }
     float mean = sum / (float)N;
-    float var  = sq / (float)N - mean * mean;
+    float var  = fmaxf(0.0f, sq / (float)N - mean * mean);
     float mu_t = *mu_running;
     float p1   = (mean - mu_t) * (mean - mu_t);
     float p2   = fmaxf(0.0f, var - tau_max);
@@ -324,44 +342,51 @@ __global__ void reflective_penalty_finish_kernel(
 
 void launch_reflective_penalty(
     const __nv_bfloat16* M,
-    float* mu_running, float* l_reflect,
+    float* mu_running, float* l_reflect, float* scratch,
     float lambda, float tau_max, float /*ema_decay*/,
     int NT, int C, cudaStream_t s
 ) {
     int N = NT * C;
     int n8 = N >> 3;
-    int blocks = max(1, min((n8 + 255) / 256, kReflBlocks));
-    reflective_stats_partials_kernel<<<blocks, 256, 0, s>>>(M, N);
+    int blocks = max(1, min((n8 + 255) / 256, kReflReduceBlocks));
+    reflective_stats_partials_kernel<<<blocks, 256, 0, s>>>(M, scratch, N);
     CUDA_CHECK_LAST();
     reflective_penalty_finish_kernel<<<1, 1, 0, s>>>(
-        mu_running, l_reflect, lambda, tau_max, N, blocks);
+        scratch, mu_running, l_reflect, lambda, tau_max, N, blocks);
     CUDA_CHECK_LAST();
 }
 
 __global__ void reflective_penalty_bwd_finish_kernel(
+    float* __restrict__ scratch,
     float* __restrict__ mu_running,
     float lambda, float tau_max, float ema_decay, int N, int blocks
 ) {
     if (threadIdx.x != 0) return;
     float sum = 0.0f, sq = 0.0f;
-    for (int b = 0; b < blocks; ++b) { sum += g_refl_sum[b]; sq += g_refl_sq[b]; }
+    for (int b = 0; b < blocks; ++b) {
+        sum += scratch[b];
+        sq  += scratch[kReflReduceBlocks + b];
+    }
     float mean = sum / (float)N;
-    float var  = sq / (float)N - mean * mean;
+    float var  = fmaxf(0.0f, sq / (float)N - mean * mean);
     float mu_target = *mu_running;
-    g_refl_params[0] = mean;
-    g_refl_params[1] = 2.0f * lambda * (mean - mu_target) / (float)N;
-    g_refl_params[2] = (var > tau_max) ? 2.0f * lambda / (float)N : 0.0f;
+    float* params = scratch + kReflReduceBlocks * 2;
+    params[0] = mean;
+    params[1] = 2.0f * lambda * (mean - mu_target) / (float)N;
+    params[2] = (var > tau_max) ? 2.0f * lambda / (float)N : 0.0f;
     *mu_running = ema_decay * mu_target + (1.0f - ema_decay) * mean;
 }
 
 __global__ void reflective_penalty_bwd_apply_kernel(
     const __nv_bfloat16* __restrict__ M,
+    const float* __restrict__ scratch,
     __nv_bfloat16* __restrict__ grad_M,
     int N
 ) {
-    float mean      = g_refl_params[0];
-    float mean_grad = g_refl_params[1];
-    float var_grad  = g_refl_params[2];
+    const float* params = scratch + kReflReduceBlocks * 2;
+    float mean      = params[0];
+    float mean_grad = params[1];
+    float var_grad  = params[2];
     const int n8 = N >> 3;
     const uint4* m8 = reinterpret_cast<const uint4*>(M);
     uint4* g8       = reinterpret_cast<uint4*>(grad_M);
@@ -390,19 +415,19 @@ __global__ void reflective_penalty_bwd_apply_kernel(
 }
 
 void launch_reflective_penalty_bwd(
-    const __nv_bfloat16* M, float* mu_running, __nv_bfloat16* grad_M,
+    const __nv_bfloat16* M, float* mu_running, float* scratch, __nv_bfloat16* grad_M,
     float lambda, float tau_max, float ema_decay,
     int NT, int C, cudaStream_t s
 ) {
     int N = NT * C;
     int n8 = N >> 3;
-    int blocks = max(1, min((n8 + 255) / 256, kReflBlocks));
-    reflective_stats_partials_kernel<<<blocks, 256, 0, s>>>(M, N);
+    int blocks = max(1, min((n8 + 255) / 256, kReflReduceBlocks));
+    reflective_stats_partials_kernel<<<blocks, 256, 0, s>>>(M, scratch, N);
     CUDA_CHECK_LAST();
     reflective_penalty_bwd_finish_kernel<<<1, 1, 0, s>>>(
-        mu_running, lambda, tau_max, ema_decay, N, blocks);
+        scratch, mu_running, lambda, tau_max, ema_decay, N, blocks);
     CUDA_CHECK_LAST();
     int apply_blocks = max(1, min((n8 + 255) / 256, 512));
-    reflective_penalty_bwd_apply_kernel<<<apply_blocks, 256, 0, s>>>(M, grad_M, N);
+    reflective_penalty_bwd_apply_kernel<<<apply_blocks, 256, 0, s>>>(M, scratch, grad_M, N);
     CUDA_CHECK_LAST();
 }

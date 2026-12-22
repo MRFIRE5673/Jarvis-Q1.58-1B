@@ -3,10 +3,14 @@ setlocal
 cd /d "%~dp0"
 title Jarvis-Q1.58-606M
 
+rem Runtime knobs (architecture, NVFP4, FP8 LM head, S2, WSD, unfrozen scalars, DeepSeek-V3 MoE are hardcoded)
+if not defined JARVIS_BATCH_SIZE set "JARVIS_BATCH_SIZE=16"
+if not defined JARVIS_SEQ_LEN set "JARVIS_SEQ_LEN=512"
+if not defined JARVIS_EXPERTS set "JARVIS_EXPERTS=4"
 if not defined JARVIS_ACCUM_STEPS set "JARVIS_ACCUM_STEPS=2"
-if not defined JARVIS_LR set "JARVIS_LR=2e-5"
-if not defined JARVIS_ROUTER_NOISE set "JARVIS_ROUTER_NOISE=0.1"
+if not defined JARVIS_LR set "JARVIS_LR=6e-4"
 if not defined JARVIS_TRAIN_TOKENS set "JARVIS_TRAIN_TOKENS=400000000"
+if not defined JARVIS_FREEZE_BACKBONE set "JARVIS_FREEZE_BACKBONE=0"
 if not defined JARVIS_THERMAL_GUARD set "JARVIS_THERMAL_GUARD=1"
 
 rem Direct command line argument dispatch
@@ -26,12 +30,10 @@ echo =====================================================================
 echo                       JARVIS Q1.58 606M
 echo =====================================================================
 call :show_model_status
-echo MoE Router: Gumbel-STE Top-2 (sigma=%JARVIS_ROUTER_NOISE%)
+echo Architecture: NVFP4+FP8_LM+ReLU2 ^| S2(int8_blk256+int16_sr+bf16) ^| Top-2 MoE (E=%JARVIS_EXPERTS%)
+echo Optimizer: WSD AdamW (lr=%JARVIS_LR%, beta2=0.95, wd=0.1, warmup=3%%, freeze_backbone=%JARVIS_FREEZE_BACKBONE%)
+echo Batch: B=%JARVIS_BATCH_SIZE%, T=%JARVIS_SEQ_LEN%, accum=%JARVIS_ACCUM_STEPS% ^| Budget: %JARVIS_TRAIN_TOKENS% tokens
 echo Thermal guard: ON (GPU throttle 75C, abort 80C)
-echo Training microbatch: B=8, T=512, accumulation=%JARVIS_ACCUM_STEPS%
-echo Training token budget: %JARVIS_TRAIN_TOKENS%
-echo Base learning rate: %JARVIS_LR%
-if "%JARVIS_PAPER_FIDELITY%"=="1" echo Literal paper ternary ablation: ON (fresh run required)
 echo.
 echo  1 Chat / Agent
 echo  2 One-shot prompt
@@ -81,6 +83,13 @@ python jarvis_engine\bench_engine.py
 goto back
 
 :rebuild
+set "VS2022_VCVARS=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+if exist "%VS2022_VCVARS%" (
+    call "%VS2022_VCVARS%" -vcvars_ver=14.44
+    set "DISTUTILS_USE_SDK=1"
+) else (
+    echo WARNING: VS 2022 BuildTools vcvars64.bat not found; falling back to setup.py detection.
+)
 pushd jarvis_engine\cuda_engine
 set "JARVIS_ALLOW_CUDA_MISMATCH=1"
 python build_engine.py
@@ -136,7 +145,6 @@ set "JARVIS_TRAIN_DATA=data\assistant_sft_tokens.npy"
 set "JARVIS_TRAIN_MASK=data\assistant_sft_tokens_mask.npy"
 set "JARVIS_TRAIN_TOKENS=20000000"
 set "JARVIS_LR=1.5e-4"
-if not defined JARVIS_MOE_SPARSE set "JARVIS_MOE_SPARSE=1"
 call :ensure_sft_data
 if errorlevel 1 goto instruction_done
 echo Baseline held-out conversation-and-code loss:
@@ -162,7 +170,6 @@ set "JARVIS_TRAIN_DATA=%SAVED_JARVIS_TRAIN_DATA%"
 set "JARVIS_LR=%SAVED_JARVIS_LR%"
 set "JARVIS_TRAIN_MASK=%SAVED_JARVIS_TRAIN_MASK%"
 set "JARVIS_TRAIN_TOKENS=%SAVED_JARVIS_TRAIN_TOKENS%"
-set "JARVIS_MOE_SPARSE="
 goto back
 
 :ensure_sft_data

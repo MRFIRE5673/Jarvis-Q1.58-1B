@@ -1,0 +1,70 @@
+{
+  "name": "3_S2_bigB_E4_B16_T512_a1",
+  "E": 4,
+  "B": 16,
+  "T": 512,
+  "acc": 1,
+  "lr": 2e-05,
+  "steps": 1000,
+  "tok_per_step": 8192,
+  "load": "",
+  "save": "",
+  "status": "ok",
+  "nan_inf_detected": false,
+  "nvidia_smi_base_mib": 1149,
+  "losses_sampled": {
+    "1": {
+      "loss": 11.019669532775879,
+      "ema": 11.019669532775879,
+      "tok_s": 14179.719988528632
+    },
+    "50": {
+      "loss": 8.935590744018555,
+      "ema": 10.114669400390436,
+      "tok_s": 39926.460450655315
+    },
+    "200": {
+      "loss": 7.531053066253662,
+      "ema": 7.831357287744508,
+      "tok_s": 41116.28288846846
+    },
+    "500": {
+      "loss": 7.128939628601074,
+      "ema": 7.1420902417125305,
+      "tok_s": 41438.27023839958
+    },
+    "1000": {
+      "loss": 6.937087059020996,
+      "ema": 6.964238320204708,
+      "tok_s": 41616.42648634973
+    }
+  },
+  "vram_fmt_info": {
+    "opt_fmt": "int8_blk256",
+    "weight_fmt": "int16_sr",
+    "grad_fmt": "bf16",
+    "trainable_params": 554927104,
+    "opt_mib": 1074.9775695800781,
+    "w_master_mib": 1058.44140625,
+    "w_active_bf16_mib": 1058.439453125,
+    "grad_mib": 1058.439453125,
+    "grad_scratch_mib": 0.0,
+    "total_owg_mib": 3191.858428955078,
+    "bytes_per_param": 6.031253690574825
+  },
+  "overall_tok_s": 41616.41771255105,
+  "steady_tok_s": 41709.334247106344,
+  "ema_final": 6.964238320204708,
+  "last50_loss_mean": 6.958351993560791,
+  "max_grad_norm": 5.227440456669721,
+  "ternary_stats": {
+    "neg1_pct": 34.51940298080444,
+    "zero_pct": 30.97433666388194,
+    "pos1_pct": 34.50626035531362,
+    "nonfinite": false,
+    "total_w": 503316480
+  },
+  "nvidia_smi_peak_mib": 8310,
+  "nvidia_smi_delta_mib": 7161,
+  "max_gpu_temp_c": 71.21
+}

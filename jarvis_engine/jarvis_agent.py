@@ -31,8 +31,8 @@ if sys.platform == "win32":
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 _CODE_EXECUTION_ENABLED = False
 JARVIS_ENGINE_PATH = os.path.join(WORKSPACE_ROOT, "jarvis_engine")
-SPARSE_DIR = os.path.join(WORKSPACE_ROOT, "sparse_model_cuda")
-ATTN_DIR = os.path.join(WORKSPACE_ROOT, "associative_attention_cuda")
+SPARSE_DIR = os.path.join(WORKSPACE_ROOT, "legacy_extensions", "sparse_model_cuda")
+ATTN_DIR = os.path.join(WORKSPACE_ROOT, "legacy_extensions", "associative_attention_cuda")
 
 for p in [WORKSPACE_ROOT, JARVIS_ENGINE_PATH, SPARSE_DIR, ATTN_DIR]:
     if os.path.isdir(p) and p not in sys.path:
@@ -40,6 +40,8 @@ for p in [WORKSPACE_ROOT, JARVIS_ENGINE_PATH, SPARSE_DIR, ATTN_DIR]:
 
 from evaluate_jarvis import (
     load_jarvis_model,
+    load_jt2b_engine,
+    resolve_default_ckpt,
     sample_next_token,
     resolve_device,
     get_autocast,
@@ -167,11 +169,20 @@ class AgentTools:
         alloc = torch.cuda.memory_allocated() / (1024 ** 3)
         reserved = torch.cuda.memory_reserved() / (1024 ** 3)
         max_alloc = torch.cuda.max_memory_allocated() / (1024 ** 3)
+        native_line = ""
+        try:
+            from jarvis_engine.cuda_engine import eng
+            if eng is not None:
+                mi = eng.memory_info()
+                native_line = f"\nDevice Used:    {mi['used_mb']} / {mi['total_mb']} MiB"
+        except Exception:
+            pass
         return (
             f"GPU: {name}\n"
             f"VRAM Allocated: {alloc:.2f} GB\n"
             f"VRAM Reserved:  {reserved:.2f} GB\n"
             f"Peak VRAM:      {max_alloc:.2f} GB"
+            f"{native_line}"
         )
 
 
@@ -241,10 +252,12 @@ def execute_tool(tool_name: str, arg: str) -> str:
 # ---------------------------------------------------------------------------
 
 class JarvisAgent:
-    def __init__(self, model, enc, device="auto"):
+    def __init__(self, model, enc, device="auto", ckpt_path=None, native_eng=None):
         self.model = model
         self.enc = enc
         self.device = resolve_device(device)
+        self.ckpt_path = ckpt_path
+        self.native_eng = native_eng
         self.auto_execute = False
 
     def format_prompt(self, prompt: str) -> str:
@@ -255,15 +268,16 @@ class JarvisAgent:
         return f"User: {s}\nAssistant: "
 
     def generate_response(self, prompt: str, max_tokens: int = 200, temp: float = 0.4):
-        """Streams generation from model using native CUDA engine (100+ tok/s) with fallback."""
+        """Streams generation from model using native CUDA engine (JT2B packed fast path) with fallback."""
         stop_sequences = ["\nUser:", "User:", "<|endoftext|>", "\n\n\n"]
         formatted_prompt = self.format_prompt(prompt)
 
         if self.device == "cuda" and torch.cuda.is_available():
             try:
                 from evaluate_jarvis import get_native_engine
-                native_eng = get_native_engine()
+                native_eng = self.native_eng or get_native_engine(self.ckpt_path)
                 if native_eng is not None:
+                    self.native_eng = native_eng
                     prompt_ids = self.enc.encode_ordinary(formatted_prompt)
                     if not prompt_ids:
                         prompt_ids = [self.enc.eot_token]
@@ -298,8 +312,10 @@ class JarvisAgent:
                         if stop_s in result:
                             result = result.split(stop_s, 1)[0]
                     return result.strip()
-            except Exception:
-                pass  # Fall back to PyTorch
+            except Exception as e:
+                if self.model is None:
+                    raise
+                print(f"[agent] Native fallback to PyTorch: {e}", file=sys.stderr)
 
         self.model.eval()
         self.model.reset_state()
@@ -391,9 +407,15 @@ def run_interactive_agent():
         print("Python/CMD tools are disabled for this session; file and GPU tools remain available.")
 
     device = resolve_device(args.device)
-    model, ckpt_path, step = load_jarvis_model(args.ckpt, device=device)
+    resolved_hint = resolve_default_ckpt(args.ckpt)
+    if device == "cuda" and resolved_hint and resolved_hint.endswith(".jt2b"):
+        native_eng, manifest = load_jt2b_engine(resolved_hint)
+        model, ckpt_path, step = None, resolved_hint, manifest.get("step", 0)
+    else:
+        model, ckpt_path, step = load_jarvis_model(args.ckpt, device=device)
+        native_eng = None
     enc = ENCODING
-    agent = JarvisAgent(model, enc, device=device)
+    agent = JarvisAgent(model, enc, device=device, ckpt_path=ckpt_path, native_eng=native_eng)
     agent.auto_execute = args.auto
 
     print("\n" + "=" * 60)

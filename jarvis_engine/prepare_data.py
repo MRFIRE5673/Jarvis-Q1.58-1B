@@ -106,6 +106,8 @@ def arguments():
     parser.add_argument("tokens", nargs="?", type=int, help="legacy English-only token count (default: 20M)")
     parser.add_argument("--english-tokens", type=int)
     parser.add_argument("--code-tokens", type=int)
+    parser.add_argument("--skip-english-tokens", type=int, default=0,
+                        help="skip first N English tokens (e.g. 100000000 to avoid reusing 100M run data)")
     parser.add_argument("--output", default=os.path.join("data", "train_tokens.npy"))
     args = parser.parse_args()
     if args.english_tokens is None and args.code_tokens is None:
@@ -115,6 +117,8 @@ def arguments():
         parser.error("use either [tokens] or both --english-tokens and --code-tokens")
     if args.english_tokens < 0 or args.code_tokens < 0 or args.english_tokens + args.code_tokens <= 0:
         parser.error("token counts must be non-negative and their sum must be positive")
+    if args.skip_english_tokens < 0:
+        parser.error("--skip-english-tokens must be non-negative")
     return args
 
 
@@ -135,6 +139,14 @@ def main():
             paths = list_parquet_shards(repo, "sample/10BT/")
             rows = iter_parquet_rows(repo, paths, "FineWeb-Edu", ["text"])
             english = TokenStream(token_chunks(rows, "text", "FineWeb-Edu"), "FineWeb-Edu")
+            if args.skip_english_tokens:
+                print(f"Skipping first {args.skip_english_tokens:,} FineWeb-Edu tokens...", flush=True)
+                rem = args.skip_english_tokens
+                while rem > 0:
+                    take = min(rem, 1_000_000)
+                    english.read(take)
+                    rem -= take
+                print(f"Skipped {args.skip_english_tokens:,} FineWeb-Edu tokens.", flush=True)
         if code_n:
             # Rows use the `content` field. Reading `code` silently skipped every row.
             repo = "codeparrot/github-code"
@@ -170,6 +182,7 @@ def main():
         with open(metadata_tmp, "w", encoding="utf-8", newline="\n") as f:
             f.write(
                 f"mode={mode}\ntokens={total}\nenglish_tokens={english_n}\ncode_tokens={code_n}\n"
+                f"skip_english_tokens={args.skip_english_tokens}\n"
                 f"english_source=HuggingFaceFW/fineweb-edu:sample-10BT\n"
                 f"code_source=codeparrot/github-code:Parquet\n"
                 f"code_licenses={LICENSE_LABEL if code_n else 'none'}\n"

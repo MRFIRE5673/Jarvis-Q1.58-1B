@@ -31,8 +31,8 @@ if sys.platform == "win32":
 # Ensure repo paths are in sys.path
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 JARVIS_ENGINE_PATH = os.path.join(WORKSPACE_ROOT, "jarvis_engine")
-SPARSE_DIR = os.path.join(WORKSPACE_ROOT, "sparse_model_cuda")
-ATTN_DIR = os.path.join(WORKSPACE_ROOT, "associative_attention_cuda")
+SPARSE_DIR = os.path.join(WORKSPACE_ROOT, "legacy_extensions", "sparse_model_cuda")
+ATTN_DIR = os.path.join(WORKSPACE_ROOT, "legacy_extensions", "associative_attention_cuda")
 
 for p in [WORKSPACE_ROOT, JARVIS_ENGINE_PATH, SPARSE_DIR, ATTN_DIR]:
     if os.path.isdir(p) and p not in sys.path:
@@ -279,14 +279,22 @@ def load_jarvis_model(ckpt_path=None, device="auto"):
 
 def print_model_info(model, ckpt_path, device="auto"):
     device = resolve_device(device)
-    status = model.get_backend_status()
-    n_params, param_str = model.param_count()
     device_name = get_device_name(device)
-    vram_alloc = (torch.cuda.memory_allocated() / (1024 ** 3)) if (device == "cuda" and torch.cuda.is_available()) else 0.0
-    vram_res = (torch.cuda.memory_reserved() / (1024 ** 3)) if (device == "cuda" and torch.cuda.is_available()) else 0.0
-
     print("\n--- Model & System Information ---")
     print(f"Checkpoint:          {ckpt_path}")
+    if model is None:
+        if _NATIVE_MANIFEST is not None:
+            print(f"Format:              JT2B packed 2-bit + FP8 E4M3 (E={_NATIVE_MANIFEST.get('E')}, step={_NATIVE_MANIFEST.get('step')})")
+        print(f"Device:              {device} ({device_name})")
+        if _NATIVE_ENGINE is not None:
+            mi = _NATIVE_ENGINE.memory_info()
+            print(f"VRAM Delta (JT2B):   {_NATIVE_VRAM_DELTA_MB} MiB  (GPU used: {mi['used_mb']} / {mi['total_mb']} MiB)")
+        print("----------------------------------\n")
+        return
+    status = model.get_backend_status()
+    n_params, param_str = model.param_count()
+    vram_alloc = (torch.cuda.memory_allocated() / (1024 ** 3)) if (device == "cuda" and torch.cuda.is_available()) else 0.0
+    vram_res = (torch.cuda.memory_reserved() / (1024 ** 3)) if (device == "cuda" and torch.cuda.is_available()) else 0.0
     print(f"Parameter Count:     {n_params:,} ({param_str})")
     print(f"Attention Backend:   {status['attn_backend'].upper()} ({status['attn_cuda_blocks']} blocks)")
     print(f"Sparse MoE Backend:  {status['moe_backend'].upper()} ({status['moe_cuda_blocks']} blocks)")
@@ -368,26 +376,125 @@ def sample_next_token(
 
 
 _NATIVE_ENGINE = None
+_NATIVE_ENGINE_PATH = None
+_NATIVE_MANIFEST = None
+_NATIVE_VRAM_DELTA_MB = 0
+
+
+def resolve_default_ckpt(ckpt_path=None):
+    if ckpt_path and os.path.exists(ckpt_path):
+        return os.path.abspath(ckpt_path)
+    for candidate in [
+        ckpt_path,
+        "data/jarvis_1b_e4_780m_sft_v2.jt2b",
+        "data/jarvis_1b_e4_780m.jt2b",
+        "data/jarvis_cuda.ckpt",
+        "data/jarvis_e4_2bit.jt2b",
+        "ckpt_step_0004209.pt",
+        "data/ckpt_step_0004209.pt",
+    ]:
+        if candidate:
+            c = resolve_path(candidate)
+            if c and os.path.exists(c):
+                return c
+    return None
+
+
+def load_jt2b_engine(jt2b_path, device_id=0):
+    """Load a packed .jt2b file into the lightweight inference-only CUDA engine (<400 MiB on E=4)."""
+    import json, struct, numpy as np
+    global _NATIVE_ENGINE, _NATIVE_ENGINE_PATH, _NATIVE_MANIFEST, _NATIVE_VRAM_DELTA_MB
+    from jarvis_engine.cuda_engine import eng
+    if eng is None:
+        raise RuntimeError("Native CUDA engine is not available.")
+
+    resolved = os.path.abspath(jt2b_path)
+    if _NATIVE_ENGINE is not None and _NATIVE_ENGINE_PATH == resolved and eng.jt2b_is_loaded():
+        return _NATIVE_ENGINE, _NATIVE_MANIFEST
+
+    with open(resolved, "rb") as f:
+        magic = f.read(4)
+        if magic != b"JT2B":
+            raise ValueError(f"Invalid JT2B magic in {resolved}: {magic!r}")
+        ver, jlen = struct.unpack("<II", f.read(8))
+        manifest = json.loads(f.read(jlen).decode("utf-8"))
+        base = 12 + jlen
+
+        L = int(manifest["L"])
+        C = int(manifest["C"])
+        H = int(manifest["H"])
+        E = int(manifest["E"])
+        hi = int(manifest["hi"])
+        Vp = int(manifest["Vp"])
+        V = 50257
+
+        mem_before = eng.memory_info()["used_mb"]
+        eng.destroy()
+        eng.init_infer(C, H, L, E, 2, hi, V, Vp, 0.1, 0.99, device_id)
+        eng.jt2b_init(L, C, H, E, hi, V, Vp, 0.1, 0.99)
+
+        tensors = manifest["tensors"]
+        for name, meta in tensors.items():
+            f.seek(base + meta["offset"])
+            raw = f.read(meta["nbytes"])
+            if len(raw) != meta["nbytes"]:
+                raise ValueError(f"Truncated tensor '{name}' in {resolved}")
+            dtype = meta["dtype"]
+            if name == "emb" and dtype == "fp8_e4m3":
+                eng.jt2b_load_emb_fp8(raw, float(meta["scale"]))
+            elif dtype == "ternary_2bit":
+                kind, layer_s = name.split(".", 1)
+                eng.jt2b_load_ternary_2bit(kind, int(layer_s), raw, float(meta["alpha"]))
+            elif dtype == "fp32":
+                arr = np.frombuffer(raw, dtype="<f4").copy()
+                if "." in name:
+                    base_name, layer_s = name.split(".", 1)
+                    eng.jt2b_load_f32(base_name, int(layer_s), arr)
+                else:
+                    eng.jt2b_load_f32(name, -1, arr)
+
+        eng.init_decode()
+        mem_after = eng.memory_info()["used_mb"]
+
+    _NATIVE_ENGINE = eng
+    _NATIVE_ENGINE_PATH = resolved
+    _NATIVE_MANIFEST = manifest
+    _NATIVE_VRAM_DELTA_MB = max(0, mem_after - mem_before)
+    has_v2 = ("expert_biases" in tensors) and any(k.startswith("lsf_vscale.") for k in tensors)
+    print(
+        f"[JT2B] Loaded {resolved} (E={E}, step={manifest.get('step', 0)}, "
+        f"v2_scalars={has_v2}, file={os.path.getsize(resolved)/1e6:.1f} MB, "
+        f"VRAM_delta={_NATIVE_VRAM_DELTA_MB} MiB, gpu_used={mem_after} MiB)"
+    )
+    return eng, manifest
+
 
 def get_native_engine(ckpt_path=None):
     """Initializes and returns the singleton native CUDA C++ inference engine."""
-    global _NATIVE_ENGINE
-    if _NATIVE_ENGINE is not None:
+    global _NATIVE_ENGINE, _NATIVE_ENGINE_PATH, _NATIVE_MANIFEST
+    resolved = resolve_default_ckpt(ckpt_path)
+    if _NATIVE_ENGINE is not None and (resolved is None or _NATIVE_ENGINE_PATH == resolved):
         return _NATIVE_ENGINE
     try:
         from jarvis_engine.cuda_engine import eng
+        if eng is None:
+            return None
+        if resolved and resolved.endswith(".jt2b"):
+            eng_loaded, _ = load_jt2b_engine(resolved)
+            return eng_loaded
+        eng.destroy()
         eng.init(
             1, 512, 1024, 16, 24, 4, 2, 2048, 50257, 50304, 64, 1,
             1e-4, 0.9, 0.999, 1e-8, 0.01, 1.0, 0.01, 0.01, 0.1, 0.99, 0
         )
-        resolved = ckpt_path
-        if not resolved or not os.path.exists(resolved):
-            resolved = resolve_path("data/jarvis_cuda.ckpt")
         if resolved and os.path.exists(resolved) and resolved.endswith(".ckpt"):
             eng.load_checkpoint(resolved)
         _NATIVE_ENGINE = eng
+        _NATIVE_ENGINE_PATH = resolved
+        _NATIVE_MANIFEST = None
         return _NATIVE_ENGINE
     except Exception as e:
+        print(f"[native_engine] Fallback to PyTorch: {e}", file=sys.stderr)
         return None
 
 
@@ -437,7 +544,7 @@ def generate_streaming(
 
             sync_device(device)
             t_start = time.perf_counter()
-            tokens = native_eng.generate(prompt_ids, max_new_tokens, temperature, top_p, top_k, stream_cb, 1.4)
+            tokens = native_eng.generate(prompt_ids, max_new_tokens, temperature, top_p, top_k, stream_cb, repetition_penalty)
             sync_device(device)
             t_end = time.perf_counter()
 
@@ -457,19 +564,29 @@ def generate_streaming(
             duration = t_end - t_start
             n_tokens = len(tokens)
             tok_s = n_tokens / max(duration, 1e-5)
-            peak_vram = (torch.cuda.max_memory_allocated() / (1024 ** 3)) if torch.cuda.is_available() else 0.0
+            backend_tag = "Native JT2B-2bit CUDA" if _NATIVE_MANIFEST is not None else "Native C++/CUDA Engine"
+            peak_vram_gb = (_NATIVE_VRAM_DELTA_MB / 1024.0) if _NATIVE_MANIFEST is not None else (
+                (torch.cuda.max_memory_allocated() / (1024 ** 3)) if torch.cuda.is_available() else 0.0
+            )
 
             print("-" * 50)
             print(f"Tokens Generated:  {n_tokens}")
             print(f"Generation Time:   {duration:.3f} s")
-            print(f"Throughput:        {tok_s:.1f} tok/s  [Native C++/CUDA Engine]")
+            print(f"Throughput:        {tok_s:.1f} tok/s  [{backend_tag}]")
+            if _NATIVE_MANIFEST is not None:
+                mi = native_eng.memory_info()
+                print(f"VRAM Delta (JT2B): {_NATIVE_VRAM_DELTA_MB} MiB  (GPU used: {mi['used_mb']} / {mi['total_mb']} MiB)")
 
             return result.strip(), {
                 "tokens_generated": n_tokens,
                 "generation_time_s": duration,
                 "tokens_per_sec": tok_s,
-                "peak_vram_gb": peak_vram,
+                "peak_vram_gb": peak_vram_gb,
+                "vram_delta_mb": _NATIVE_VRAM_DELTA_MB,
             }
+
+    if model is None:
+        raise RuntimeError("PyTorch fallback model not loaded; CUDA native engine unavailable.")
 
     # 2. Fallback PyTorch Path
     model.eval()
@@ -583,7 +700,10 @@ def interactive_terminal(model, enc, args, ckpt_path, device="auto"):
             print("Exiting Jarvis terminal. Goodbye!")
             break
         elif cmd == "/reset":
-            model.reset_state()
+            if model is not None:
+                model.reset_state()
+            elif _NATIVE_ENGINE is not None:
+                _NATIVE_ENGINE.reset_decode_state()
             print("  [State] Model liquid membrane states and positional offsets cleared.")
             continue
         elif cmd == "/info":
@@ -672,8 +792,13 @@ def main():
     enc = ENCODING
     device = resolve_device(args.device)
 
-    # 1. Load production model
-    model, ckpt_path, trained_step = load_jarvis_model(args.ckpt, device=device)
+    # 1. Fast inference-only JT2B path (zero PyTorch model allocation, <400 MiB VRAM on E=4)
+    resolved_hint = resolve_default_ckpt(args.ckpt)
+    if (args.interactive or args.prompt) and device == "cuda" and resolved_hint and resolved_hint.endswith(".jt2b"):
+        load_jt2b_engine(resolved_hint)
+        model, ckpt_path, trained_step = None, resolved_hint, _NATIVE_MANIFEST.get("step", 0)
+    else:
+        model, ckpt_path, trained_step = load_jarvis_model(args.ckpt, device=device)
 
     # 2. Interactive Terminal Mode
     if args.interactive:

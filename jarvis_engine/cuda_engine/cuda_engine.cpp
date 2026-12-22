@@ -1,147 +1,145 @@
 // =============================================================================
-// cuda_engine.cpp — Parameter & Workspace Memory Allocation
+// cuda_engine.cpp — S2 Parameter & Sparse Workspace Memory Allocation
 // =============================================================================
-// Allocates all GPU memory. Called ONCE before the CUDA Graph is captured.
-// All pointers are stable throughout the training run (CUDA Graph requirement).
+// Zero redundant w_bf16 buffers for tok_emb, qkv, out, expert_w1, expert_w2.
+// Only tiny final_norm_w (2 KB), norm1/2_w (96 KB), and router_w (192 KB E=4)
+// keep BF16 copies; a single 6 MiB w_tmp_bf16 scratch handles rare M<64 fallback.
 // =============================================================================
 #include "cuda_engine.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
-#include <vector>
-#include <cstdlib>
 #include <cuda_runtime.h>
 
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
 static void dev_alloc_bf16(bf16** p, size_t n, const char* tag = nullptr) {
     size_t bytes = n * sizeof(bf16);
     if (cudaMalloc(p, bytes) != cudaSuccess)
-        throw std::runtime_error("cudaMalloc BF16 failed");
+        throw std::runtime_error(std::string("cudaMalloc BF16 failed: ") + (tag ? tag : ""));
     cudaMemset(*p, 0, bytes);
-    if (tag) printf("  [alloc] %-35s  %9zu elems  %7.2f MB\n",
-                     tag, n, bytes / 1048576.0);
-}
-
-static bool sparse_moe_requested_alloc() {
-    const char* v = std::getenv("JARVIS_MOE_SPARSE");
-    return v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y');
+    if (tag) printf("  [alloc] %-35s  %9zu elems  %7.2f MB\n", tag, n, bytes / 1048576.0);
 }
 
 static void dev_alloc_fp32(float** p, size_t n, const char* tag = nullptr) {
     size_t bytes = n * sizeof(float);
     if (cudaMalloc(p, bytes) != cudaSuccess)
-        throw std::runtime_error("cudaMalloc FP32 failed");
+        throw std::runtime_error(std::string("cudaMalloc FP32 failed: ") + (tag ? tag : ""));
     cudaMemset(*p, 0, bytes);
-    if (tag) printf("  [alloc] %-35s  %9zu elems  %7.2f MB\n",
-                     tag, n, bytes / 1048576.0);
+    if (tag) printf("  [alloc] %-35s  %9zu elems  %7.2f MB\n", tag, n, bytes / 1048576.0);
 }
 
 static void dev_alloc_i32(int** p, size_t n, const char* tag = nullptr) {
     size_t bytes = n * sizeof(int);
     if (cudaMalloc(p, bytes) != cudaSuccess)
-        throw std::runtime_error("cudaMalloc I32 failed");
+        throw std::runtime_error(std::string("cudaMalloc I32 failed: ") + (tag ? tag : ""));
     cudaMemset(*p, 0, bytes);
 }
 
-// Allocate an array of L device pointers, each pointing to n BF16 elements
 static void alloc_layer_bf16(bf16*** arr, int L, size_t n_each) {
     *arr = new bf16*[L]();
     for (int l = 0; l < L; ++l) dev_alloc_bf16(&(*arr)[l], n_each);
 }
 
-// Allocate an array of L device pointers, each pointing to n FP32 elements
 static void alloc_layer_fp32(float*** arr, int L, size_t n_each) {
     *arr = new float*[L]();
     for (int l = 0; l < L; ++l) dev_alloc_fp32(&(*arr)[l], n_each);
 }
 
-// ---------------------------------------------------------------------------
-// alloc_params
-// ---------------------------------------------------------------------------
 void alloc_params(JarvisParams& p, const JarvisConfig& cfg) {
-    const int L   = cfg.n_layers;
-    const int C   = cfg.d_model;
-    const int H   = cfg.n_heads;
-    const int E   = cfg.n_experts;
-    const int hi  = cfg.expert_hidden;
-    const int Vp  = cfg.vocab_padded;
+    const int L  = cfg.n_layers;
+    const int C  = cfg.d_model;
+    const int H  = cfg.n_heads;
+    const int E  = cfg.n_experts;
+    const int hi = cfg.expert_hidden;
+    const int Vp = cfg.vocab_padded;
+    const bool freeze = (cfg.freeze_backbone != 0);
 
-    printf("[alloc_params] Allocating model parameters...\n");
+    printf("[alloc_params] Allocating S2 parameters (zero w_bf16, freeze_backbone=%d)...\n", (int)freeze);
+    init_vram_format_codebooks();
+    p.vf_bytes = VramFormatBytes{};
+    auto& vb = p.vf_bytes;
 
-    // ---- Embedding ----
-    dev_alloc_bf16(&p.tok_emb,      (size_t)Vp * C, "tok_emb BF16");
-    dev_alloc_fp32(&p.tok_emb_fp32, (size_t)Vp * C, "tok_emb FP32 master");
-    dev_alloc_fp32(&p.tok_emb_m,    (size_t)Vp * C, "tok_emb Adam m");
-    dev_alloc_fp32(&p.tok_emb_v,    (size_t)Vp * C, "tok_emb Adam v");
+    // Tied embedding / LM head: int16_sr master only (no 98.25 MiB BF16 duplicate!)
+    vb.w_master_bytes += alloc_weight_master(p.tok_emb_wm, (size_t)Vp * C);
+    if (!freeze) {
+        vb.opt_bytes        += alloc_opt_state(p.tok_emb_opt, (size_t)Vp * C);
+        vb.trainable_params += (size_t)Vp * C;
+    }
 
-    // ---- Final norm ----
+    // Final norm (tiny 1K vector)
     dev_alloc_bf16(&p.final_norm_w,      (size_t)C, "final_norm_w BF16");
     dev_alloc_fp32(&p.final_norm_w_fp32, (size_t)C, "final_norm_w FP32");
-    dev_alloc_fp32(&p.final_norm_m,      (size_t)C, "final_norm Adam m");
-    dev_alloc_fp32(&p.final_norm_v,      (size_t)C, "final_norm Adam v");
+    vb.w_active_bf16  += (size_t)C * sizeof(bf16);
+    vb.w_master_bytes += (size_t)C * sizeof(float);
+    if (!freeze) {
+        vb.opt_bytes        += alloc_opt_state(p.final_norm_opt, (size_t)C);
+        vb.trainable_params += (size_t)C;
+    }
 
-    // ---- Per-layer: QKV [3C, C] ----
-    alloc_layer_bf16(&p.qkv_w,     L, (size_t)3 * C * C);
-    alloc_layer_fp32(&p.qkv_fp32,  L, (size_t)3 * C * C);
-    alloc_layer_fp32(&p.qkv_m,     L, (size_t)3 * C * C);
-    alloc_layer_fp32(&p.qkv_v,     L, (size_t)3 * C * C);
+    p.qkv_wm    = new WeightMasterBuf[L](); p.qkv_opt    = new OptStateBuf[L]();
+    p.out_wm    = new WeightMasterBuf[L](); p.out_opt    = new OptStateBuf[L]();
+    p.exp_w1_wm = new WeightMasterBuf[L](); p.exp_w1_opt = new OptStateBuf[L]();
+    p.exp_w2_wm = new WeightMasterBuf[L](); p.exp_w2_opt = new OptStateBuf[L]();
+    p.router_wm = new WeightMasterBuf[L](); p.router_opt = new OptStateBuf[L]();
 
-    // ---- Per-layer: Out proj [C, C] ----
-    alloc_layer_bf16(&p.out_w,     L, (size_t)C * C);
-    alloc_layer_fp32(&p.out_fp32,  L, (size_t)C * C);
-    alloc_layer_fp32(&p.out_m,     L, (size_t)C * C);
-    alloc_layer_fp32(&p.out_v,     L, (size_t)C * C);
+    alloc_layer_bf16(&p.router_w, L, (size_t)E * C);
+    vb.w_active_bf16 += (size_t)L * (size_t)E * C * sizeof(bf16);
 
-    // ---- Per-layer: Expert W1 [E, hi, C] ----
-    alloc_layer_bf16(&p.expert_w1,   L, (size_t)E * hi * C);
-    alloc_layer_fp32(&p.exp_w1_fp32, L, (size_t)E * hi * C);
-    alloc_layer_fp32(&p.exp_w1_m,    L, (size_t)E * hi * C);
-    alloc_layer_fp32(&p.exp_w1_v,    L, (size_t)E * hi * C);
+    for (int l = 0; l < L; ++l) {
+        const size_t n_qkv = (size_t)3 * C * C;
+        const size_t n_out = (size_t)C * C;
+        const size_t n_w1  = (size_t)E * hi * C;
+        const size_t n_w2  = (size_t)E * C * hi;
+        const size_t n_rtr = (size_t)E * C;
 
-    // ---- Per-layer: Expert W2 [E, C, hi] ----
-    alloc_layer_bf16(&p.expert_w2,   L, (size_t)E * C * hi);
-    alloc_layer_fp32(&p.exp_w2_fp32, L, (size_t)E * C * hi);
-    alloc_layer_fp32(&p.exp_w2_m,    L, (size_t)E * C * hi);
-    alloc_layer_fp32(&p.exp_w2_v,    L, (size_t)E * C * hi);
+        vb.w_master_bytes += alloc_weight_master(p.qkv_wm[l],    n_qkv);
+        vb.w_master_bytes += alloc_weight_master(p.out_wm[l],    n_out);
+        vb.w_master_bytes += alloc_weight_master(p.exp_w1_wm[l], n_w1);
+        vb.w_master_bytes += alloc_weight_master(p.exp_w2_wm[l], n_w2);
+        vb.w_master_bytes += alloc_weight_master(p.router_wm[l], n_rtr);
 
-    // ---- Per-layer: Router [C, E] (not ternary quantized — too small) ----
-    alloc_layer_bf16(&p.router_w,  L, (size_t)C * E);
-    alloc_layer_fp32(&p.router_fp32, L, (size_t)C * E);
-    alloc_layer_fp32(&p.router_m,  L, (size_t)C * E);
-    alloc_layer_fp32(&p.router_v,  L, (size_t)C * E);
+        if (!freeze) {
+            vb.opt_bytes += alloc_opt_state(p.qkv_opt[l], n_qkv);
+            vb.opt_bytes += alloc_opt_state(p.out_opt[l], n_out);
+            vb.trainable_params += n_qkv + n_out;
+        }
+        vb.opt_bytes += alloc_opt_state(p.exp_w1_opt[l], n_w1);
+        vb.opt_bytes += alloc_opt_state(p.exp_w2_opt[l], n_w2);
+        vb.opt_bytes += alloc_opt_state(p.router_opt[l], n_rtr);
+        vb.trainable_params += n_w1 + n_w2 + n_rtr;
+    }
+    printf("  [S2] trainable_params=%zu opt=%.2fMiB w_master=%.2fMiB w_bf16=%.2fMiB (saved ~%.1fMiB)\n",
+           vb.trainable_params,
+           vb.opt_bytes / 1048576.0,
+           vb.w_master_bytes / 1048576.0,
+           vb.w_active_bf16 / 1048576.0,
+           ((size_t)Vp * C + (size_t)L * (4ULL*C*C + 2ULL*E*hi*C)) * sizeof(bf16) / 1048576.0);
 
-    // ---- Per-layer: RMSNorm weights [C] ----
-    alloc_layer_bf16(&p.norm1_w,   L, (size_t)C);
-    alloc_layer_fp32(&p.norm1_fp32,L, (size_t)C);
-    alloc_layer_fp32(&p.norm1_m,   L, (size_t)C);
-    alloc_layer_fp32(&p.norm1_v,   L, (size_t)C);
-
-    alloc_layer_bf16(&p.norm2_w,   L, (size_t)C);
-    alloc_layer_fp32(&p.norm2_fp32,L, (size_t)C);
-    alloc_layer_fp32(&p.norm2_m,   L, (size_t)C);
-    alloc_layer_fp32(&p.norm2_v,   L, (size_t)C);
-
-    // ---- Per-layer: Per-head gamma [H] ----
-    alloc_layer_fp32(&p.gamma_raw, L, (size_t)H);
-    alloc_layer_fp32(&p.gamma_m,   L, (size_t)H);
-    alloc_layer_fp32(&p.gamma_v,   L, (size_t)H);
-
-    // ---- Per-layer: LSF var_scale [1] ----
+    alloc_layer_bf16(&p.norm1_w,    L, (size_t)C);
+    alloc_layer_fp32(&p.norm1_fp32, L, (size_t)C);
+    alloc_layer_bf16(&p.norm2_w,    L, (size_t)C);
+    alloc_layer_fp32(&p.norm2_fp32, L, (size_t)C);
+    alloc_layer_fp32(&p.gamma_raw,  L, (size_t)H);
     alloc_layer_fp32(&p.lsf_vscale, L, 1);
-    alloc_layer_fp32(&p.lsf_vm,     L, 1);
-    alloc_layer_fp32(&p.lsf_vv,     L, 1);
-
+    for (int l = 0; l < L; ++l) {
+        float one = 1.0f;
+        CUDA_CHECK(cudaMemcpy(p.lsf_vscale[l], &one, sizeof(float), cudaMemcpyHostToDevice));
+    }
+    if (!freeze) {
+        alloc_layer_fp32(&p.norm1_m, L, (size_t)C);
+        alloc_layer_fp32(&p.norm1_v, L, (size_t)C);
+        alloc_layer_fp32(&p.norm2_m, L, (size_t)C);
+        alloc_layer_fp32(&p.norm2_v, L, (size_t)C);
+        alloc_layer_fp32(&p.gamma_m, L, (size_t)H);
+        alloc_layer_fp32(&p.gamma_v, L, (size_t)H);
+        alloc_layer_fp32(&p.lsf_vm,  L, 1);
+        alloc_layer_fp32(&p.lsf_vv,  L, 1);
+    }
     printf("[alloc_params] Done.\n");
 }
 
-// ---------------------------------------------------------------------------
-// free_params
-// ---------------------------------------------------------------------------
 void free_params(JarvisParams& p, const JarvisConfig& cfg) {
     const int L = cfg.n_layers;
-
     auto free_bf16 = [](bf16* ptr) { if (ptr) cudaFree(ptr); };
     auto free_fp32 = [](float* ptr) { if (ptr) cudaFree(ptr); };
     auto free_layer_bf16 = [&](bf16** arr) {
@@ -154,35 +152,39 @@ void free_params(JarvisParams& p, const JarvisConfig& cfg) {
         for (int l = 0; l < L; ++l) if (arr[l]) cudaFree(arr[l]);
         delete[] arr;
     };
+    auto free_wm_arr = [&](WeightMasterBuf* arr) {
+        if (!arr) return;
+        for (int l = 0; l < L; ++l) free_weight_master(arr[l]);
+        delete[] arr;
+    };
+    auto free_opt_arr = [&](OptStateBuf* arr) {
+        if (!arr) return;
+        for (int l = 0; l < L; ++l) free_opt_state(arr[l]);
+        delete[] arr;
+    };
 
-    free_bf16(p.tok_emb);      free_fp32(p.tok_emb_fp32);
-    free_fp32(p.tok_emb_m);    free_fp32(p.tok_emb_v);
+    free_weight_master(p.tok_emb_wm);
+    free_opt_state(p.tok_emb_opt);
     free_bf16(p.final_norm_w); free_fp32(p.final_norm_w_fp32);
-    free_fp32(p.final_norm_m); free_fp32(p.final_norm_v);
+    free_opt_state(p.final_norm_opt);
 
-    free_layer_bf16(p.qkv_w);    free_layer_fp32(p.qkv_fp32);
-    free_layer_fp32(p.qkv_m);    free_layer_fp32(p.qkv_v);
-    free_layer_bf16(p.out_w);    free_layer_fp32(p.out_fp32);
-    free_layer_fp32(p.out_m);    free_layer_fp32(p.out_v);
-    free_layer_bf16(p.expert_w1);free_layer_fp32(p.exp_w1_fp32);
-    free_layer_fp32(p.exp_w1_m); free_layer_fp32(p.exp_w1_v);
-    free_layer_bf16(p.expert_w2);free_layer_fp32(p.exp_w2_fp32);
-    free_layer_fp32(p.exp_w2_m); free_layer_fp32(p.exp_w2_v);
-    free_layer_bf16(p.router_w); free_layer_fp32(p.router_m);
-    free_layer_fp32(p.router_v); free_layer_fp32(p.router_fp32);
+    free_layer_bf16(p.router_w);
+    free_wm_arr(p.qkv_wm);    free_opt_arr(p.qkv_opt);
+    free_wm_arr(p.out_wm);    free_opt_arr(p.out_opt);
+    free_wm_arr(p.exp_w1_wm); free_opt_arr(p.exp_w1_opt);
+    free_wm_arr(p.exp_w2_wm); free_opt_arr(p.exp_w2_opt);
+    free_wm_arr(p.router_wm); free_opt_arr(p.router_opt);
+
     free_layer_bf16(p.norm1_w);  free_layer_fp32(p.norm1_fp32);
     free_layer_fp32(p.norm1_m);  free_layer_fp32(p.norm1_v);
     free_layer_bf16(p.norm2_w);  free_layer_fp32(p.norm2_fp32);
     free_layer_fp32(p.norm2_m);  free_layer_fp32(p.norm2_v);
     free_layer_fp32(p.gamma_raw);free_layer_fp32(p.gamma_m); free_layer_fp32(p.gamma_v);
-    free_layer_fp32(p.lsf_vscale);free_layer_fp32(p.lsf_vm);free_layer_fp32(p.lsf_vv);
+    free_layer_fp32(p.lsf_vscale);free_layer_fp32(p.lsf_vm); free_layer_fp32(p.lsf_vv);
 
     memset(&p, 0, sizeof(p));
 }
 
-// ---------------------------------------------------------------------------
-// alloc_workspace
-// ---------------------------------------------------------------------------
 void alloc_workspace(JarvisWorkspace& ws, const JarvisConfig& cfg) {
     const int L   = cfg.n_layers;
     const int C   = cfg.d_model;
@@ -196,153 +198,137 @@ void alloc_workspace(JarvisWorkspace& ws, const JarvisConfig& cfg) {
     const int T   = cfg.seq_len;
     const int NT  = B * T;
     const int NTK = NT * K;
-    const size_t route_rows = sparse_moe_requested_alloc() ? ((size_t)NTK + (size_t)E * 16) : (size_t)E * NT;
+    const bool freeze = (cfg.freeze_backbone != 0);
+    const size_t route_rows = (size_t)NTK + (size_t)E * 32;
 
-    printf("[alloc_workspace] Allocating training workspace...\n");
+    printf("[alloc_workspace] Allocating sparse MoE workspace (route_rows=%zu, freeze_backbone=%d)...\n",
+           route_rows, (int)freeze);
 
-    dev_alloc_i32 (&ws.token_ids,    (size_t)NT * cfg.accum_steps + 1, "token_ids");
+    dev_alloc_i32(&ws.token_ids, (size_t)NT * cfg.accum_steps + 1, "token_ids");
     CUDA_CHECK(cudaMalloc(&ws.target_mask, (size_t)NT * cfg.accum_steps * sizeof(unsigned char)));
-    // Capture and warmup execute before the first host batch is copied in.
-    // Zero is a valid vocabulary ID and prevents undefined embedding reads.
     CUDA_CHECK(cudaMemset(ws.token_ids, 0, ((size_t)NT * cfg.accum_steps + 1) * sizeof(int)));
-    dev_alloc_bf16(&ws.tok_emb_out,  (size_t)NT * C,     "tok_emb_out");
+    dev_alloc_bf16(&ws.tok_emb_out, (size_t)NT * C, "tok_emb_out");
 
-    // Hot path activations; layer_x receives the L2 persisting access window.
-    dev_alloc_bf16(&ws.layer_x,      (size_t)NT * C,     "layer_x [L2-hot]");
-    dev_alloc_bf16(&ws.layer_x2,     (size_t)NT * C,     "layer_x2 [L2-hot]");
+    dev_alloc_bf16(&ws.layer_x,    (size_t)NT * C,        "layer_x [L2-hot]");
+    dev_alloc_bf16(&ws.layer_x2,   (size_t)NT * C,        "layer_x2");
+    dev_alloc_bf16(&ws.norm1_out,  (size_t)NT * C,        "norm1_out");
+    dev_alloc_bf16(&ws.qkv_out,    (size_t)NT * 3 * C,    "qkv_out");
+    dev_alloc_bf16(&ws.q_buf,      (size_t)B * H * T * D, "q_buf");
+    dev_alloc_bf16(&ws.k_buf,      (size_t)B * H * T * D, "k_buf");
+    dev_alloc_bf16(&ws.v_buf,      (size_t)B * H * T * D, "v_buf");
+    dev_alloc_bf16(&ws.attn_state, (size_t)B * H * D * D, "attn_state");
+    dev_alloc_bf16(&ws.attn_out,   (size_t)NT * C,        "attn_out");
 
-    dev_alloc_bf16(&ws.norm1_out,    (size_t)NT * C,     "norm1_out");
-    dev_alloc_bf16(&ws.qkv_out,      (size_t)NT * 3 * C, "qkv_out");
-    dev_alloc_bf16(&ws.q_buf,        (size_t)B * H * T * D, "q_buf");
-    dev_alloc_bf16(&ws.k_buf,        (size_t)B * H * T * D, "k_buf");
-    dev_alloc_bf16(&ws.v_buf,        (size_t)B * H * T * D, "v_buf");
+    dev_alloc_bf16(&ws.norm2_out,            (size_t)NT * C,                          "norm2_out");
+    dev_alloc_bf16(&ws.router_logits,        (size_t)NT * E,                          "router_logits");
+    dev_alloc_fp32(&ws.router_probs,         (size_t)NT * E,                          "router_probs");
+    dev_alloc_i32 (&ws.topk_idx,             (size_t)NT * K,                          "topk_idx");
+    dev_alloc_fp32(&ws.topk_gates,           (size_t)NT * K,                          "topk_gates");
+    dev_alloc_i32 (&ws.route_pos,            (size_t)NT * K,                          "route_pos");
+    dev_alloc_i32 (&ws.expert_counts,        (size_t)E,                               "expert_counts");
+    dev_alloc_i32 (&ws.expert_offsets,       (size_t)E + 1,                           "expert_offsets");
+    dev_alloc_i32 (&ws.route_write,          (size_t)E,                               "route_write");
+    dev_alloc_fp32(&ws.expert_biases,        (size_t)L * E,                           "expert_biases [L,E]");
+    dev_alloc_fp32(&ws.route_probs_cache,    (size_t)cfg.accum_steps * L * NT * E,    "route_probs_cache");
+    dev_alloc_i32 (&ws.topk_idx_cache,       (size_t)cfg.accum_steps * L * NT * K,    "topk_idx_cache");
+    dev_alloc_fp32(&ws.topk_gates_cache,     (size_t)cfg.accum_steps * L * NT * K,    "topk_gates_cache");
+    dev_alloc_i32 (&ws.route_pos_cache,      (size_t)cfg.accum_steps * L * NT * K,    "route_pos_cache");
+    dev_alloc_i32 (&ws.expert_counts_cache,  (size_t)cfg.accum_steps * L * E,         "expert_counts_cache");
+    dev_alloc_i32 (&ws.expert_offsets_cache, (size_t)cfg.accum_steps * L * (E + 1),   "expert_offsets_cache");
 
-    // attn_state is O(BHD^2), not O(T).
-    dev_alloc_bf16(&ws.attn_state,   (size_t)B * H * D * D, "attn_state [L2-hot]");
-    dev_alloc_bf16(&ws.attn_out,     (size_t)NT * C,     "attn_out");
+    dev_alloc_bf16(&ws.dispatch_x, route_rows * C,  "dispatch_x [compact]");
+    dev_alloc_bf16(&ws.layer_h1,   route_rows * hi, "layer_h1 [compact]");
+    dev_alloc_bf16(&ws.expert_out, route_rows * C,  "expert_out [compact]");
+    dev_alloc_bf16(&ws.moe_out,    (size_t)NT * C,  "moe_out");
+    dev_alloc_fp32(&ws.lsf_alpha,  kLsfAlphaWorkspaceFloats, "lsf_alpha scratch");
+    dev_alloc_bf16(&ws.lsf_h,      (size_t)L * B * C,        "lsf_h [L,B,C]");
+    dev_alloc_bf16(&ws.lsf_out,    (size_t)NT * C,           "lsf_out");
 
-    dev_alloc_bf16(&ws.norm2_out,    (size_t)NT * C,     "norm2_out");
-    dev_alloc_bf16(&ws.router_logits,(size_t)NT * E,     "router_logits");
-    dev_alloc_fp32(&ws.router_probs, (size_t)NT * E,     "router_probs FP32");
-    dev_alloc_i32 (&ws.topk_idx,     (size_t)NT * K,     "topk_idx");
-    dev_alloc_fp32(&ws.topk_gates,   (size_t)NT * K,     "topk_gates FP32");
-    dev_alloc_i32 (&ws.route_pos,    (size_t)NT * K,     "route_pos");
-    dev_alloc_i32 (&ws.expert_counts, (size_t)E,          "expert_counts");
-    dev_alloc_i32 (&ws.expert_offsets, (size_t)E + 1,     "expert_offsets");
-    dev_alloc_i32 (&ws.route_write, (size_t)E,             "route_write");
-    dev_alloc_fp32(&ws.expert_biases, (size_t)L * E,       "expert_biases [L,E]");
-    CUDA_CHECK(cudaMemset(ws.expert_biases, 0, (size_t)L * E * sizeof(float)));
-    if (sparse_moe_requested_alloc()) {
-        dev_alloc_fp32(&ws.route_probs_cache, (size_t)cfg.accum_steps * L * NT * E, "route_probs_cache [A,L,NT,E]");
-        dev_alloc_i32(&ws.topk_idx_cache, (size_t)cfg.accum_steps * L * NT * K, "topk_idx_cache [A,L,NT,K]");
-        dev_alloc_fp32(&ws.topk_gates_cache, (size_t)cfg.accum_steps * L * NT * K, "topk_gates_cache [A,L,NT,K]");
-        dev_alloc_i32(&ws.route_pos_cache, (size_t)cfg.accum_steps * L * NT * K, "route_pos_cache [A,L,NT,K]");
-        dev_alloc_i32(&ws.expert_counts_cache, (size_t)cfg.accum_steps * L * E, "expert_counts_cache [A,L,E]");
-        dev_alloc_i32(&ws.expert_offsets_cache, (size_t)cfg.accum_steps * L * (E + 1), "expert_offsets_cache [A,L,E+1]");
+    dev_alloc_bf16(&ws.logits, (size_t)NT * Vp, "logits [NT,Vpad]");
+    dev_alloc_fp32(&ws.loss,   1,               "loss scalar");
+
+    dev_alloc_bf16(&ws.stash_x,  (size_t)L * NT * C, "stash_x [L,NT,C]");
+    dev_alloc_bf16(&ws.stash_h1, route_rows * hi,    "stash_h1 [fallback]");
+
+    const size_t tmp_w_elems = std::max((size_t)3 * C * C, (size_t)hi * C);
+    dev_alloc_bf16(&ws.w_tmp_bf16, tmp_w_elems, "w_tmp_bf16 [fallback]");
+
+    if (!freeze) {
+        CUDA_CHECK(cudaMalloc(&ws.act_norm1_q8_T, (size_t)NT * C));
+        CUDA_CHECK(cudaMalloc(&ws.act_attn_q8_T,  (size_t)NT * C));
+        CUDA_CHECK(cudaMemset(ws.act_norm1_q8_T, 0, (size_t)NT * C));
+        CUDA_CHECK(cudaMemset(ws.act_attn_q8_T,  0, (size_t)NT * C));
     }
-    dev_alloc_bf16(&ws.dispatch_x,   route_rows * C,     sparse_moe_requested_alloc() ? "dispatch_x [NTK,C] compact" : "dispatch_x [E,NT,C]");
-    dev_alloc_bf16(&ws.layer_h1,     route_rows * hi,    sparse_moe_requested_alloc() ? "layer_h1 [NTK,hi] compact" : "layer_h1 [E,NT,hi]");
-    dev_alloc_bf16(&ws.expert_out,   route_rows * C,     sparse_moe_requested_alloc() ? "expert_out [NTK,C] compact" : "expert_out [E,NT,C]");
-    dev_alloc_bf16(&ws.moe_out,      (size_t)NT * C,     "moe_out");
-    dev_alloc_fp32(&ws.lsf_alpha,    kLsfAlphaWorkspaceFloats, "lsf_alpha reduction scratch");
-    dev_alloc_bf16(&ws.lsf_h,        (size_t)L * B * C,  "lsf_h [L,B,C]");
-    dev_alloc_bf16(&ws.lsf_out,      (size_t)NT * C,     "lsf_out");
+    CUDA_CHECK(cudaMalloc(&ws.act_exp_q8_T, route_rows * C));
+    CUDA_CHECK(cudaMalloc(&ws.act_h1_q8_T,  route_rows * hi));
+    CUDA_CHECK(cudaMemset(ws.act_exp_q8_T, 0, route_rows * C));
+    CUDA_CHECK(cudaMemset(ws.act_h1_q8_T,  0, route_rows * hi));
+    CUDA_CHECK(cudaMalloc(&ws.act_inv, (size_t)(2 + 2 * E) * 4 * sizeof(float)));
+    CUDA_CHECK(cudaMemset(ws.act_inv, 0, (size_t)(2 + 2 * E) * 4 * sizeof(float)));
 
-    dev_alloc_bf16(&ws.logits,       (size_t)NT * Vp,    "logits [NT,Vpad]");
-    dev_alloc_fp32(&ws.loss,         1,                  "loss scalar");
-
-    // Backward stash
-    dev_alloc_bf16(&ws.stash_x,      (size_t)L * NT * C, "stash_x [L,NT,C]");
-    dev_alloc_bf16(&ws.stash_h1,     route_rows * hi, "stash_h1 route workspace");
-
-    // FP8 weight caches (one uint8 byte per element, allocated per-layer)
-    auto alloc_u8_arr = [&](uint8_t**& arr, size_t n_each) {
-        arr = new uint8_t*[L]();
-        for (int l = 0; l < L; ++l) { cudaMalloc(&arr[l], n_each); cudaMemset(arr[l], 0, n_each); }
-    };
-    auto alloc_f1_arr = [&](float**& arr) {
-        arr = new float*[L]();
-        for (int l = 0; l < L; ++l) { cudaMalloc(&arr[l], sizeof(float)); cudaMemset(arr[l], 0, sizeof(float)); }
-    };
-    alloc_u8_arr(ws.qkv_q8, (size_t)3*C*C);
-    alloc_u8_arr(ws.out_q8, (size_t)C*C);
-    alloc_u8_arr(ws.w1_q8,  (size_t)E*hi*C);
-    alloc_u8_arr(ws.w2_q8,  (size_t)E*C*hi);
-    alloc_f1_arr(ws.qkv_inv);
-    alloc_f1_arr(ws.out_inv);
-    alloc_f1_arr(ws.w1_inv);
-    alloc_f1_arr(ws.w2_inv);
-    printf("  [alloc] FP8 weight cache [L,per-layer]         %zu MB\n",
-           ((size_t)3*C*C + C*C + E*hi*C + E*C*hi) * L / 1048576);
-
-    const size_t act_exp_rows = sparse_moe_requested_alloc() ? route_rows : (size_t)NT;
-    CUDA_CHECK(cudaMalloc(&ws.act_norm1_q8_T, (size_t)NT * C));
-    CUDA_CHECK(cudaMalloc(&ws.act_attn_q8_T,  (size_t)NT * C));
-    CUDA_CHECK(cudaMalloc(&ws.act_exp_q8_T,   act_exp_rows * C));
-    CUDA_CHECK(cudaMalloc(&ws.act_h1_q8_T,    route_rows * hi));
-    CUDA_CHECK(cudaMalloc(&ws.act_inv,        (size_t)(2 + 2 * E) * 4 * sizeof(float)));
-    CUDA_CHECK(cudaMemset(ws.act_inv, 0,      (size_t)(2 + 2 * E) * 4 * sizeof(float)));
-
-    // Grad buffers
-    dev_alloc_bf16(&ws.d_x,          (size_t)NT * C,     "d_x");
-    dev_alloc_bf16(&ws.d_norm1,      (size_t)NT * C,     "d_norm1");
-    dev_alloc_bf16(&ws.d_qkv,        (size_t)NT * 3 * C, "d_qkv");
-    dev_alloc_bf16(&ws.d_attn_out,   (size_t)NT * C,     "d_attn_out");
-    dev_alloc_bf16(&ws.d_norm2,      (size_t)NT * C,     "d_norm2");
-    dev_alloc_bf16(&ws.d_moe,        (size_t)NT * C,     "d_moe");
-    dev_alloc_bf16(&ws.d_dispatch,   route_rows * C,     "d_dispatch route workspace");
-    dev_alloc_bf16(&ws.d_h1,         route_rows * hi,    "d_h1 route workspace");
+    dev_alloc_bf16(&ws.d_x,        (size_t)NT * C,     "d_x");
+    dev_alloc_bf16(&ws.d_norm1,    (size_t)NT * C,     "d_norm1");
+    dev_alloc_bf16(&ws.d_qkv,      (size_t)NT * 3 * C, "d_qkv");
+    dev_alloc_bf16(&ws.d_attn_out, (size_t)NT * C,     "d_attn_out");
+    dev_alloc_bf16(&ws.d_norm2,    (size_t)NT * C,     "d_norm2");
+    dev_alloc_bf16(&ws.d_moe,      (size_t)NT * C,     "d_moe");
+    dev_alloc_bf16(&ws.d_dispatch, route_rows * C,     "d_dispatch");
+    dev_alloc_bf16(&ws.d_h1,       route_rows * hi,    "d_h1");
     ws.d_h1_elems = route_rows * hi;
-    dev_alloc_fp32(&ws.dg,           (size_t)NT * 2,      "dg");
-    dev_alloc_bf16(&ws.d_rlogits,    (size_t)NT * E,      "d_rlogits");
-    dev_alloc_fp32(&ws.d_final_norm_f, (size_t)C,         "d_final_norm_f");
+    dev_alloc_fp32(&ws.dg,        (size_t)NT * 2, "dg");
+    dev_alloc_bf16(&ws.d_rlogits, (size_t)NT * E, "d_rlogits");
 
-    // Weight grad accumulators (per layer)
-    ws.d_qkv_w   = new bf16*[L]();
-    ws.d_out_w   = new bf16*[L]();
-    ws.d_exp_w1  = new bf16*[L]();
-    ws.d_exp_w2  = new bf16*[L]();
-    ws.d_norm1_w = new bf16*[L]();
-    ws.d_norm2_w = new bf16*[L]();
-    ws.d_norm1_f = new float*[L]();
-    ws.d_norm2_f = new float*[L]();
-    ws.d_gamma   = new float*[L]();
+    ws.vf_grad_bytes = VramFormatBytes{};
+    ws.d_qkv_w    = new bf16*[L]();
+    ws.d_out_w    = new bf16*[L]();
+    ws.d_exp_w1   = new bf16*[L]();
+    ws.d_exp_w2   = new bf16*[L]();
     ws.d_router_w = new bf16*[L]();
+    if (!freeze) {
+        ws.d_norm1_f    = new float*[L]();
+        ws.d_norm2_f    = new float*[L]();
+        ws.d_gamma      = new float*[L]();
+        ws.d_lsf_vscale = new float*[L]();
+    }
 
     for (int l = 0; l < L; ++l) {
-        dev_alloc_bf16(&ws.d_qkv_w[l],  (size_t)3 * C * C);
-        dev_alloc_bf16(&ws.d_out_w[l],  (size_t)C * C);
-        dev_alloc_bf16(&ws.d_exp_w1[l], (size_t)E * hi * C);
-        dev_alloc_bf16(&ws.d_exp_w2[l], (size_t)E * C * hi);
-        dev_alloc_bf16(&ws.d_norm1_w[l],(size_t)C);
-        dev_alloc_bf16(&ws.d_norm2_w[l],(size_t)C);
-        dev_alloc_fp32(&ws.d_norm1_f[l],(size_t)C);
-        dev_alloc_fp32(&ws.d_norm2_f[l],(size_t)C);
-        dev_alloc_fp32(&ws.d_gamma[l],  (size_t)H);
-        dev_alloc_bf16(&ws.d_router_w[l], (size_t)C * E);
+        if (!freeze) {
+            dev_alloc_bf16(&ws.d_qkv_w[l], (size_t)3 * C * C);
+            dev_alloc_bf16(&ws.d_out_w[l], (size_t)C * C);
+            dev_alloc_fp32(&ws.d_norm1_f[l], (size_t)C);
+            dev_alloc_fp32(&ws.d_norm2_f[l], (size_t)C);
+            dev_alloc_fp32(&ws.d_gamma[l],   (size_t)H);
+            dev_alloc_fp32(&ws.d_lsf_vscale[l], 1);
+            ws.vf_grad_bytes.grad_bytes += ((size_t)3*C*C + (size_t)C*C) * sizeof(bf16);
+        }
+        dev_alloc_bf16(&ws.d_exp_w1[l],   (size_t)E * hi * C);
+        dev_alloc_bf16(&ws.d_exp_w2[l],   (size_t)E * C * hi);
+        dev_alloc_bf16(&ws.d_router_w[l], (size_t)E * C);
+        ws.vf_grad_bytes.grad_bytes += ((size_t)E*hi*C + (size_t)E*C*hi + (size_t)E*C) * sizeof(bf16);
     }
+    if (!freeze) {
+        dev_alloc_bf16(&ws.d_tok_emb,      (size_t)Vp * C, "d_tok_emb");
+        dev_alloc_bf16(&ws.d_final_norm,   (size_t)C,      "d_final_norm");
+        dev_alloc_fp32(&ws.d_final_norm_f, (size_t)C,      "d_final_norm_f");
+        ws.vf_grad_bytes.grad_bytes += ((size_t)Vp * C + (size_t)C) * sizeof(bf16);
+    }
+    printf("  [S2] grad_persistent=%.2fMiB\n", ws.vf_grad_bytes.grad_bytes / 1048576.0);
 
-    dev_alloc_bf16(&ws.d_tok_emb,    (size_t)Vp * C,   "d_tok_emb");
-    dev_alloc_bf16(&ws.d_final_norm, (size_t)C,        "d_final_norm");
-    dev_alloc_fp32(&ws.grad_norm_sq, 1,                "grad_norm_sq");
-    dev_alloc_fp32(&ws.l_balance,    1,                "l_balance");
-    dev_alloc_fp32(&ws.l_reflect,    1,                "l_reflect");
-    dev_alloc_fp32(&ws.mu_running,   1,                "mu_running");
-    dev_alloc_i32 (&ws.adam_step,    1,                "adam_step");
-    dev_alloc_fp32(&ws.d_bc1,        1,                "d_bc1 (bias_corr1)");
-    dev_alloc_fp32(&ws.d_bc2,        1,                "d_bc2 (bias_corr2)");
-    dev_alloc_fp32(&ws.d_clip_coef,  1,                "d_clip_coef");
-    dev_alloc_fp32(&ws.d_lr,         1,                "d_lr (scheduled lr)");
-
+    dev_alloc_fp32(&ws.grad_norm_sq, 1,                  "grad_norm_sq");
+    dev_alloc_fp32(&ws.l_reflect,    1,                  "l_reflect");
+    dev_alloc_fp32(&ws.mu_running,   1,                  "mu_running");
+    dev_alloc_fp32(&ws.refl_scratch, kReflScratchFloats, "refl_scratch");
+    dev_alloc_i32 (&ws.adam_step,    1,                  "adam_step");
+    dev_alloc_fp32(&ws.d_bc1,        1,                  "d_bc1");
+    dev_alloc_fp32(&ws.d_bc2,        1,                  "d_bc2");
+    dev_alloc_fp32(&ws.d_clip_coef,  1,                  "d_clip_coef");
+    { float one = 1.0f; CUDA_CHECK(cudaMemcpy(ws.d_clip_coef, &one, sizeof(float), cudaMemcpyHostToDevice)); }
+    dev_alloc_fp32(&ws.d_lr,         1,                  "d_lr");
     printf("[alloc_workspace] Done.\n");
 }
 
-// ---------------------------------------------------------------------------
-// free_workspace
-// ---------------------------------------------------------------------------
 void free_workspace(JarvisWorkspace& ws, const JarvisConfig& cfg) {
     const int L = cfg.n_layers;
-
     #define FD(ptr) do { if (ptr) { cudaFree(ptr); ptr = nullptr; } } while(0)
 
     FD(ws.token_ids); FD(ws.target_mask); FD(ws.tok_emb_out);
@@ -356,16 +342,21 @@ void free_workspace(JarvisWorkspace& ws, const JarvisConfig& cfg) {
     FD(ws.expert_biases);
     FD(ws.route_probs_cache); FD(ws.topk_idx_cache); FD(ws.topk_gates_cache);
     FD(ws.route_pos_cache); FD(ws.expert_counts_cache); FD(ws.expert_offsets_cache);
-    FD(ws.dispatch_x);FD(ws.layer_h1); FD(ws.expert_out); FD(ws.moe_out);
-    FD(ws.lsf_alpha); FD(ws.lsf_h);   FD(ws.lsf_out);
-    FD(ws.logits);    FD(ws.loss);
-    FD(ws.stash_x);   FD(ws.stash_h1);
+    FD(ws.dispatch_x); FD(ws.layer_h1); FD(ws.expert_out); FD(ws.moe_out);
+    FD(ws.lsf_alpha);  FD(ws.lsf_h);    FD(ws.lsf_out);
+    FD(ws.logits);     FD(ws.loss);
+    FD(ws.stash_x);    FD(ws.stash_h1);
+    FD(ws.w_tmp_bf16);
+    FD(ws.act_norm1_q8_T); FD(ws.act_attn_q8_T); FD(ws.act_exp_q8_T); FD(ws.act_h1_q8_T);
+    FD(ws.act_inv);
+    FD(ws.d_x); FD(ws.d_norm1); FD(ws.d_qkv); FD(ws.d_attn_out);
+    FD(ws.d_norm2); FD(ws.d_moe); FD(ws.d_dispatch); FD(ws.d_h1);
+    FD(ws.d_tok_emb); FD(ws.d_final_norm); FD(ws.d_final_norm_f); FD(ws.dg); FD(ws.d_rlogits);
+    FD(ws.grad_norm_sq); FD(ws.l_reflect); FD(ws.mu_running); FD(ws.refl_scratch);
+    FD(ws.adam_step); FD(ws.d_bc1); FD(ws.d_bc2); FD(ws.d_clip_coef); FD(ws.d_lr);
 
-    auto fl_u8 = [&](uint8_t** arr) {
-        if (!arr) return;
-        for (int l = 0; l < L; ++l) if (arr[l]) cudaFree(arr[l]);
-        delete[] arr;
-    };
+    #undef FD
+
     auto fl_bf16 = [&](bf16** arr) {
         if (!arr) return;
         for (int l = 0; l < L; ++l) if (arr[l]) cudaFree(arr[l]);
@@ -376,66 +367,37 @@ void free_workspace(JarvisWorkspace& ws, const JarvisConfig& cfg) {
         for (int l = 0; l < L; ++l) if (arr[l]) cudaFree(arr[l]);
         delete[] arr;
     };
-
-    // FP8 weight caches
-    fl_u8(ws.qkv_q8); fl_u8(ws.out_q8); fl_u8(ws.w1_q8); fl_u8(ws.w2_q8);
-    fl_fp32(ws.qkv_inv); fl_fp32(ws.out_inv); fl_fp32(ws.w1_inv); fl_fp32(ws.w2_inv);
-    FD(ws.act_norm1_q8_T); FD(ws.act_attn_q8_T); FD(ws.act_exp_q8_T); FD(ws.act_h1_q8_T);
-    FD(ws.act_inv);
-    FD(ws.d_x);       FD(ws.d_norm1);
-    FD(ws.d_qkv);     FD(ws.d_attn_out); FD(ws.d_norm2);
-    FD(ws.d_moe);     FD(ws.d_dispatch); FD(ws.d_h1);
-    FD(ws.d_tok_emb); FD(ws.d_final_norm); FD(ws.d_final_norm_f); FD(ws.dg); FD(ws.d_rlogits);
-    FD(ws.grad_norm_sq); FD(ws.l_balance);
-    FD(ws.l_reflect);    FD(ws.mu_running);
-    FD(ws.adam_step);
-    FD(ws.d_bc1);
-    FD(ws.d_bc2);
-    FD(ws.d_clip_coef);
-    FD(ws.d_lr);
-
-    #undef FD
-
-    fl_bf16(ws.d_qkv_w);   fl_bf16(ws.d_out_w);
-    fl_bf16(ws.d_exp_w1);  fl_bf16(ws.d_exp_w2);
-    fl_bf16(ws.d_norm1_w); fl_bf16(ws.d_norm2_w); fl_bf16(ws.d_router_w);
+    fl_bf16(ws.d_qkv_w); fl_bf16(ws.d_out_w);
+    fl_bf16(ws.d_exp_w1); fl_bf16(ws.d_exp_w2); fl_bf16(ws.d_router_w);
     fl_fp32(ws.d_norm1_f); fl_fp32(ws.d_norm2_f);
-    fl_fp32(ws.d_gamma);
+    fl_fp32(ws.d_gamma); fl_fp32(ws.d_lsf_vscale);
 
     memset(&ws, 0, sizeof(ws));
 }
 
-// ---------------------------------------------------------------------------
-// zero_grad_buffers — called at the start of each accumulation window
-// Zeros grad accumulators so microstep-0 starts from clean state.
-// Using cudaMemsetAsync to overlap with previous step's operations.
-// ---------------------------------------------------------------------------
 void zero_grad_buffers(JarvisWorkspace& ws, const JarvisConfig& cfg, cudaStream_t s) {
-    const int L   = cfg.n_layers;
-    const int C   = cfg.d_model;
-    const int H   = cfg.n_heads;
-    const int E   = cfg.n_experts;
-    const int hi  = cfg.expert_hidden;
-    const int Vp  = cfg.vocab_padded;
-    const int NT  = cfg.NT();
-    const int NTK = cfg.NTK();
+    const int L  = cfg.n_layers;
+    const int C  = cfg.d_model;
+    const int H  = cfg.n_heads;
+    const int E  = cfg.n_experts;
+    const int hi = cfg.expert_hidden;
+    const int Vp = cfg.vocab_padded;
 
-    // Zero weight grad accumulators
     for (int l = 0; l < L; ++l) {
-        cudaMemsetAsync(ws.d_qkv_w[l],  0, 3*C*C*sizeof(bf16),    s);
-        cudaMemsetAsync(ws.d_out_w[l],  0, C*C*sizeof(bf16),       s);
-        cudaMemsetAsync(ws.d_exp_w1[l], 0, E*hi*C*sizeof(bf16),    s);
-        cudaMemsetAsync(ws.d_exp_w2[l], 0, E*C*hi*sizeof(bf16),    s);
-        cudaMemsetAsync(ws.d_norm1_w[l],0, C*sizeof(bf16),          s);
-        cudaMemsetAsync(ws.d_norm2_w[l],0, C*sizeof(bf16),          s);
-        cudaMemsetAsync(ws.d_norm1_f[l],0, C*sizeof(float),         s);
-        cudaMemsetAsync(ws.d_norm2_f[l],0, C*sizeof(float),         s);
-        cudaMemsetAsync(ws.d_gamma[l],  0, H*sizeof(float),         s);
+        if (ws.d_qkv_w[l]) cudaMemsetAsync(ws.d_qkv_w[l],  0, (size_t)3*C*C*sizeof(bf16), s);
+        if (ws.d_out_w[l]) cudaMemsetAsync(ws.d_out_w[l],  0, (size_t)C*C*sizeof(bf16),   s);
+        cudaMemsetAsync(ws.d_exp_w1[l],   0, (size_t)E*hi*C*sizeof(bf16), s);
+        cudaMemsetAsync(ws.d_exp_w2[l],   0, (size_t)E*C*hi*sizeof(bf16), s);
+        cudaMemsetAsync(ws.d_router_w[l], 0, (size_t)E*C*sizeof(bf16),    s);
+        if (ws.d_norm1_f && ws.d_norm1_f[l])       cudaMemsetAsync(ws.d_norm1_f[l], 0, (size_t)C*sizeof(float), s);
+        if (ws.d_norm2_f && ws.d_norm2_f[l])       cudaMemsetAsync(ws.d_norm2_f[l], 0, (size_t)C*sizeof(float), s);
+        if (ws.d_gamma && ws.d_gamma[l])           cudaMemsetAsync(ws.d_gamma[l],   0, (size_t)H*sizeof(float), s);
+        if (ws.d_lsf_vscale && ws.d_lsf_vscale[l]) cudaMemsetAsync(ws.d_lsf_vscale[l], 0, sizeof(float), s);
     }
-    cudaMemsetAsync(ws.d_tok_emb,    0, Vp*C*sizeof(bf16),          s);
-    cudaMemsetAsync(ws.d_final_norm, 0, C*sizeof(bf16),             s);
-    cudaMemsetAsync(ws.grad_norm_sq, 0, sizeof(float),              s);
-    cudaMemsetAsync(ws.l_balance,    0, sizeof(float),              s);
-    cudaMemsetAsync(ws.l_reflect,    0, sizeof(float),              s);
-    cudaMemsetAsync(ws.loss,         0, sizeof(float),              s);
+    if (ws.d_tok_emb)      cudaMemsetAsync(ws.d_tok_emb,      0, (size_t)Vp*C*sizeof(bf16),  s);
+    if (ws.d_final_norm)   cudaMemsetAsync(ws.d_final_norm,   0, (size_t)C*sizeof(bf16),     s);
+    if (ws.d_final_norm_f) cudaMemsetAsync(ws.d_final_norm_f, 0, (size_t)C*sizeof(float),    s);
+    cudaMemsetAsync(ws.grad_norm_sq, 0, sizeof(float), s);
+    cudaMemsetAsync(ws.l_reflect,    0, sizeof(float), s);
+    cudaMemsetAsync(ws.loss,         0, sizeof(float), s);
 }

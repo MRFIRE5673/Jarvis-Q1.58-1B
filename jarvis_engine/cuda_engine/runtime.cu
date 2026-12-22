@@ -1,5 +1,8 @@
 // =============================================================================
-// runtime.cu — JarvisRuntime Implementation
+// runtime.cu — CUDA Device Context, Stream, L2 Persistence & Graph Lifecycle
+// =============================================================================
+// Pipeline role: initializes the GPU stream, 24 MB L2 set-aside persisting window,
+// and optional CUDA Graph capture/replay utilities used by the engine.
 // =============================================================================
 // RTX 5070 / SM120 / CUDA 12.8+
 // =============================================================================
@@ -54,19 +57,11 @@ void JarvisRuntime::init(int device) {
     CUDA_CHECK(cudaEventCreate(&ev_start));
     CUDA_CHECK(cudaEventCreate(&ev_stop));
 
-    // Keep the measured 24 MB default; override with JARVIS_L2_PIN_MB to tune.
+    // Committed 24 MB persisting L2 set-aside (of 48 MB L2 on RTX 5070).
     if (props.persistingL2CacheMaxSize > 0) {
         size_t max_persisting_cache_size = (size_t)props.persistingL2CacheMaxSize;
         persisting_cache_size = std::min(max_persisting_cache_size,
                                          (size_t)24 * 1024 * 1024);
-        if (const char* env = std::getenv("JARVIS_L2_PIN_MB")) {
-            char* end = nullptr;
-            long mb = std::strtol(env, &end, 10);
-            if (end != env && *end == '\0' && mb >= 0) {
-                persisting_cache_size = (size_t)mb > max_persisting_cache_size / (1024 * 1024)
-                    ? max_persisting_cache_size : (size_t)mb * 1024 * 1024;
-            }
-        }
         CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, persisting_cache_size));
         printf("[runtime] L2 persisting set-aside: %.0f MB (of %.0f MB total L2)\n",
                persisting_cache_size / 1048576.0f,

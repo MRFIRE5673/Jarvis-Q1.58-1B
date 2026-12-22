@@ -1,5 +1,8 @@
 // =============================================================================
-// attention.cu — Associative Linear Attention Kernels
+// attention.cu — Forward/Backward O(N) Associative Linear Attention Primitives
+// =============================================================================
+// Pipeline role: ELU+1+RoPE feature maps and chunked associative scan kernels
+// for linear attention forward/backward (legacy module linked alongside core_kernels).
 // =============================================================================
 // See attention.h for design rationale.
 //

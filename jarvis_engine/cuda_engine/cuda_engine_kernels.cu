@@ -1,5 +1,8 @@
 // =============================================================================
-// cuda_engine_kernels.cu — Core CUDA Kernels (Optimized for SM120 / RTX 5070)
+// cuda_engine_kernels.cu — Vectorized Elementwise, Activation & Norm Kernels
+// =============================================================================
+// Pipeline role: 128-bit BF16 elementwise/residual/activation kernels (GELU,
+// ReLU2, reflective penalty) shared across forward and backward layer steps.
 // =============================================================================
 // RTX 5070: 48 SMs, 672 GB/s GDDR7, 48 MB L2, SM12.0
 //
@@ -71,6 +74,38 @@ __global__ void tok_emb_fwd_kernel(
 void launch_tok_emb_fwd(const int* ids, const bf16* emb, bf16* out,
                          int NT, int C, cudaStream_t s) {
     tok_emb_fwd_kernel<<<NT, 128, 0, s>>>(ids, emb, out, C);
+    CUDA_CHECK_LAST();
+}
+
+__global__ void tok_emb_fwd_i16_kernel(
+    const int*     __restrict__ ids,
+    const int16_t* __restrict__ emb_i16,
+    bf16*          __restrict__ out,
+    int C
+) {
+    int tok = blockIdx.x;
+    int id  = __ldg(ids + tok);
+    int vec_C = C >> 3;
+    const uint4* src = reinterpret_cast<const uint4*>(emb_i16 + (size_t)id * C);
+          uint4* dst = reinterpret_cast<      uint4*>(out     + (size_t)tok * C);
+    for (int i = threadIdx.x; i < vec_C; i += blockDim.x) {
+        uint4 u = __ldg(src + i);
+        const int16_t* qi = reinterpret_cast<const int16_t*>(&u);
+        uint4 o;
+        __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&o);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            ob[j] = __float22bfloat162_rn(make_float2(
+                (float)qi[j * 2 + 0] * kInt16Scale,
+                (float)qi[j * 2 + 1] * kInt16Scale));
+        }
+        dst[i] = o;
+    }
+}
+
+void launch_tok_emb_fwd_i16(const int* ids, const int16_t* emb_i16, bf16* out,
+                            int NT, int C, cudaStream_t s) {
+    tok_emb_fwd_i16_kernel<<<NT, 128, 0, s>>>(ids, emb_i16, out, C);
     CUDA_CHECK_LAST();
 }
 
@@ -492,7 +527,7 @@ void launch_compute_clip_coef(const float* norm_sq, float* coef, float max_norm,
 // 9. AUXILIARY LOSS COMBINE
 // ===========================================================================
 __global__ void combine_aux_loss_kernel(float* loss, const float* lb, const float* lr) {
-    if (threadIdx.x == 0) *loss += *lb + *lr;
+    if (threadIdx.x == 0) *loss += (lb ? *lb : 0.0f) + (lr ? *lr : 0.0f);
 }
 
 void launch_combine_aux_loss(float* loss, const float* lb, const float* lr, cudaStream_t s) {

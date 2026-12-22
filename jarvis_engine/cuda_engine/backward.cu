@@ -1,5 +1,8 @@
 // =============================================================================
-// backward.cu — Backward Pass Gradient Utilities
+// backward.cu — Backward Gradient Helpers (Accumulation, Scaling & Norms)
+// =============================================================================
+// Pipeline role: gradient accumulation, scaling, multi-tensor L2 norm reductions,
+// and auxiliary backward helpers invoked after layer backward passes.
 // =============================================================================
 // Implements gradient flow helpers that don't belong in specific sub-modules:
 //   1. Accumulate gradient into accumulator buffer (BF16 += BF16, scaled)

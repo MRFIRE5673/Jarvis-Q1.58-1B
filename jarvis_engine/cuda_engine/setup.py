@@ -122,13 +122,15 @@ if env_arch:
     for arch in env_arch.replace(";", " ").split():
         arch_clean = arch.strip().replace(".", "")
         if arch_clean:
-            target_archs.append(f"-gencode=arch=compute_{arch_clean},code=sm_{arch_clean}")
+            garch = "120a" if arch_clean == "120" else arch_clean
+            target_archs.append(f"-gencode=arch=compute_{garch},code=sm_{garch}")
 elif torch.cuda.is_available():
     try:
         cap = torch.cuda.get_device_capability()
         arch_code = f"{cap[0]}{cap[1]}"
-        target_archs.append(f"-gencode=arch=compute_{arch_code},code=sm_{arch_code}")
-        print(f"[setup.py] Auto-detected GPU architecture: sm_{arch_code}")
+        garch = "120a" if arch_code == "120" else arch_code
+        target_archs.append(f"-gencode=arch=compute_{garch},code=sm_{garch}")
+        print(f"[setup.py] Auto-detected GPU architecture: sm_{garch}")
     except Exception:
         pass
 
@@ -225,16 +227,14 @@ sources = [
     "cuda_engine.cpp",     # Memory allocation (no kernels)
     "runtime.cu",          # Stream, graph, L2 persistence
     "cublaslt_engine.cu",  # cuBLASLt GEMM orchestration
-    "attention.cu",        # ELU+RoPE, Associative Linear Attention
     "moe.cu",              # Top-2 gating, dispatch, expert, scatter
     "liquid_state_fusion.cu",# LSF SNN membrane dynamics
-    "ternary.cu",          # Q1.58 ternary quantization + STE
     "cuda_engine_kernels.cu",# RMSNorm, XEnt, embedding, residual add
-    "optimizer.cu",        # Fused vec4 AdamW
-    "backward.cu",         # Grad accumulation, router backward
+    "optimizer.cu",        # Device LR/clip + small FP32 AdamW
+    "vram_formats.cu",     # Committed S2 (int8_blk256 + int16_sr)
     "core_kernels.cu",     # RMSNorm fwd/bwd, linear attn fwd/bwd, MoE combine
-    "full_engine.cu",      # 24-layer orchestration + CUDA Graph
-    "decode.cu",           # Native single-token decode & autoregressive generation
+    "full_engine.cu",      # 24-layer orchestration + checkpoint v2
+    "decode.cu",           # Native JT2B 2-bit/FP8 inference & sampling
 ]
 
 # =============================================================================

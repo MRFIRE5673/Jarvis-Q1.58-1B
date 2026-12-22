@@ -1,5 +1,8 @@
 // =============================================================================
-// optimizer.cu — Fused AdamW (vec4, runnable first)
+// optimizer.cu — LR Scheduler (Cosine/WSD), Clipping & FP32 Fused AdamW
+// =============================================================================
+// Pipeline role: device-side bias correction, global grad clipping, cosine/WSD
+// LR schedule, and the FP32 vec8 reference AdamW kernel (S2 uses vram_formats).
 // =============================================================================
 // vec4 = float4 for FP32 m/v/p (4 elements per transaction).
 // BF16 grad/weight use bfloat162 pairs (2 BF16 per instruction).
@@ -144,17 +147,13 @@ __global__ void prepare_optimizer_step_kernel(
     float* d_lr,
     const float* d_grad_norm_sq,
     float beta1, float beta2, float grad_clip, float base_lr,
-    int warmup_steps, int decay_steps, float min_lr_ratio, int lr_step_offset
+    int warmup_steps, int decay_steps, float min_lr_ratio, int lr_step_offset,
+    int sched_mode
 ) {
     if (threadIdx.x != 0) return;
     int t = atomicAdd(d_step_count, 1) + 1;  // pre-increment (t = new step)
-    float b1t = 1.0f;
-    float b2t = 1.0f;
-    // Use fast iterative approach: beta^t computed on device
-    // For small t this is fine; use __powf for large t
     *d_bc1 = 1.0f / (1.0f - __powf(beta1, (float)t));
     *d_bc2 = 1.0f / (1.0f - __powf(beta2, (float)t));
-    (void)b1t; (void)b2t;
 
     // Compute clip coef: min(grad_clip / (sqrt(grad_norm_sq) + 1e-6), 1.0)
     float norm_sq = *d_grad_norm_sq;
@@ -170,6 +169,21 @@ __global__ void prepare_optimizer_step_kernel(
     float scale;
     if (warmup_steps > 0 && schedule_t <= warmup_steps) {
         scale = (float)schedule_t / (float)warmup_steps;
+    } else if (sched_mode == 1) {
+        // WSD: Warmup -> flat peak up to 80% of decay_steps -> 20% cosine cooldown
+        int stable_end = (int)lrintf(0.80f * (float)decay_steps);
+        if (stable_end < warmup_steps) stable_end = warmup_steps;
+        if (schedule_t <= stable_end) {
+            scale = 1.0f;
+        } else if (decay_steps > stable_end && schedule_t < decay_steps) {
+            float p = ((float)schedule_t - (float)stable_end) /
+                      (float)(decay_steps - stable_end);
+            p = fminf(fmaxf(p, 0.0f), 1.0f);
+            scale = min_lr_ratio + 0.5f * (1.0f - min_lr_ratio) *
+                    (1.0f + cosf(3.14159265358979323846f * p));
+        } else {
+            scale = min_lr_ratio;
+        }
     } else if (decay_steps > warmup_steps && schedule_t < decay_steps) {
         float p = ((float)schedule_t - (float)warmup_steps) /
                   (float)(decay_steps - warmup_steps);
@@ -189,12 +203,13 @@ void launch_prepare_optimizer_step(
     const float* d_grad_norm_sq,
     float beta1, float beta2, float grad_clip, float base_lr,
     int warmup_steps, int decay_steps, float min_lr_ratio, int lr_step_offset,
-    cudaStream_t s
+    cudaStream_t s,
+    int sched_mode
 ) {
     prepare_optimizer_step_kernel<<<1, 32, 0, s>>>(
         d_step_count, d_bc1, d_bc2, d_clip_coef, d_lr,
         d_grad_norm_sq, beta1, beta2, grad_clip, base_lr,
-        warmup_steps, decay_steps, min_lr_ratio, lr_step_offset);
+        warmup_steps, decay_steps, min_lr_ratio, lr_step_offset, sched_mode);
     CUDA_CHECK_LAST();
 }
 
@@ -222,6 +237,63 @@ void launch_adamw_fused(
             beta1, beta2, eps, wd,
             d_bc1, d_bc2, d_clip_coef, d_lr, N, nullptr);
     }
+    CUDA_CHECK_LAST();
+}
+
+__global__ void adamw_fp32_small_kernel(
+    float* __restrict__ p_fp32, __nv_bfloat16* __restrict__ p_bf16,
+    float* __restrict__ m, float* __restrict__ v,
+    const float* __restrict__ grad_fp32,
+    float beta1, float beta2, float eps_sq, float wd,
+    const float* __restrict__ d_bc1, const float* __restrict__ d_bc2,
+    const float* __restrict__ d_clip_coef, const float* __restrict__ d_lr,
+    int N
+) {
+    float bc1 = *d_bc1, bc2 = *d_bc2, clip_coef = *d_clip_coef, lr = *d_lr;
+    if (!isfinite(clip_coef)) return;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    float g = grad_fp32[i] * clip_coef;
+    if (!isfinite(g)) return;
+    float mj = beta1 * m[i] + (1.0f - beta1) * g;
+    float vj = beta2 * v[i] + (1.0f - beta2) * g * g;
+    float pj = p_fp32[i];
+    pj -= lr * ((mj * bc1) * rsqrtf(vj * bc2 + eps_sq) + wd * pj);
+    m[i] = mj;
+    v[i] = vj;
+    p_fp32[i] = pj;
+    if (p_bf16) p_bf16[i] = __float2bfloat16(pj);
+}
+
+void launch_adamw_fp32_small(
+    float* p_fp32, __nv_bfloat16* p_bf16, float* m, float* v,
+    const float* grad_fp32, float beta1, float beta2, float eps, float wd,
+    const float* d_bc1, const float* d_bc2, const float* d_clip_coef, const float* d_lr,
+    int N, cudaStream_t s
+) {
+    int blk = (N <= 32) ? 32 : 256;
+    int grd = (N + blk - 1) / blk;
+    adamw_fp32_small_kernel<<<grd, blk, 0, s>>>(
+        p_fp32, p_bf16, m, v, grad_fp32, beta1, beta2, eps * eps, wd,
+        d_bc1, d_bc2, d_clip_coef, d_lr, N);
+    CUDA_CHECK_LAST();
+}
+
+__global__ void grad_norm_sq_f32_kernel(const float* __restrict__ g, float* __restrict__ out, int N) {
+    float local = 0.0f;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N; i += gridDim.x * blockDim.x) {
+        float x = g[i];
+        local += x * x;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) local += __shfl_down_sync(0xffffffff, local, off);
+    if ((threadIdx.x & 31) == 0 && local != 0.0f) atomicAdd(out, local);
+}
+
+void launch_grad_norm_sq_f32(const float* g, float* out, int N, cudaStream_t s) {
+    int blk = (N <= 32) ? 32 : 256;
+    int grd = (N + blk - 1) / blk;
+    grad_norm_sq_f32_kernel<<<grd, blk, 0, s>>>(g, out, N);
     CUDA_CHECK_LAST();
 }
 

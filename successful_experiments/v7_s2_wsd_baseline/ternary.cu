@@ -1,5 +1,8 @@
 // =============================================================================
-// ternary.cu — Q1.58 Spiking Ternary Quantization (BitNet b1.58)
+// ternary.cu — FP32 Reference BitNet b1.58 Ternary Quantization & STE Mask
+// =============================================================================
+// Pipeline role: AbsMean scaling, {-1, 0, +1} projection, and |W| <= alpha STE
+// gradient masking for the FP32 master-weight path (S2 uses vram_formats.cu).
 // =============================================================================
 // Architecture (architecture.md §4.2):
 //   α = mean(|W|)                            AbsMean scaling

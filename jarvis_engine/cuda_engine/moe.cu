@@ -1,5 +1,8 @@
 // =============================================================================
-// moe.cu — Sparse MoE CUDA Kernel Implementations
+// moe.cu — Sparse Top-2 MoE Routing, Dispatch, Combine & Aux-Free Bias Update
+// =============================================================================
+// Pipeline role: Gumbel-STE Top-2 gating (E<=16), compact rows_pad=32 dispatch,
+// scatter-combine fwd/bwd, and DeepSeek-V3 auxiliary-loss-free bias updates.
 // =============================================================================
 #include "moe.h"
 #include "cuda_engine.h"
@@ -29,69 +32,65 @@ __device__ __forceinline__ float warp_sum(float v) {
 //    experts in backward — no "ghost gradient" to unselected experts.
 //    probs[] still written as full-distribution softmax for load-balance loss.
 // ===========================================================================
-__global__ void top2_gating_kernel(
-    const __nv_bfloat16* __restrict__ logits,    // [NT, 4]
-    float*               __restrict__ probs,     // [NT, 4]  full softmax — for load balance
+template <int E_MAX>
+__global__ void top2_gating_kernel_t(
+    const __nv_bfloat16* __restrict__ logits,    // [NT, E]
+    float*               __restrict__ probs,     // [NT, E]
     int*                 __restrict__ topk_idx,  // [NT, 2]
     float*               __restrict__ topk_gates,// [NT, 2]
     int*                 __restrict__ expert_counts,
-    const float*         __restrict__ expert_biases, // [4] or nullptr (DeepSeek-V3 aux-free)
-    int NT, float noise_std, const int* step, int noise_seed
+    const float*         __restrict__ expert_biases, // [E] or nullptr
+    int NT, int E, float noise_std, const int* step, int noise_seed,
+    int sched_mode, int decay_steps, int lr_step_offset
 ) {
     int tok = blockIdx.x * blockDim.x + threadIdx.x;
     if (tok >= NT) return;
 
-    int base = tok * 4;
-    float raw[4];    // raw logits
-    float noised[4]; // logits + bias + Gumbel noise (used for hard selection)
+    int base = tok * E;
+    float raw[E_MAX];
+    float noised[E_MAX];
 
-    // ---- Load logits + compute Gumbel noise --------------------------------
     unsigned step_seed = step ? (unsigned)(*step) : 0u;
-    #pragma unroll
-    for (int e = 0; e < 4; ++e) {
+    if (noise_std > 0.0f && sched_mode == 1 && decay_steps > 0 && step) {
+        int sched_t = (*step + 1) - lr_step_offset;
+        int stable_end = (int)lrintf(0.80f * (float)decay_steps);
+        if (sched_t > stable_end) {
+            float denom = (float)((decay_steps > stable_end) ? (decay_steps - stable_end) : 1);
+            float frac = fminf(1.0f, fmaxf(0.0f, (float)(sched_t - stable_end) / denom));
+            noise_std *= (1.0f - frac);
+        }
+    }
+    float mx = -FLT_MAX;
+    for (int e = 0; e < E; ++e) {
         raw[e] = __bfloat162float(logits[base + e]);
+        mx = fmaxf(mx, raw[e]);
         float bias_e = expert_biases ? expert_biases[e] : 0.0f;
         if (noise_std > 0.0f) {
-            // Stateless Gumbel noise: -log(-log(u)), u ~ Uniform(0,1)
-            // Uses the same hash chain as before for CUDA-graph determinism.
             unsigned h = (unsigned)(tok * 0x9e3779b9u) ^
                          (unsigned)(e * 0x85ebca6bu) ^
                          (unsigned)(noise_seed * 0xc2b2ae35u) ^
                          (step_seed * 0x27d4eb2fu);
             h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15;
             float u1 = ((h  & 0x00ffffffu) + 1.0f) * (1.0f / 16777217.0f);
-            float g  = -logf(-logf(u1));  // Gumbel(0,1)
+            float g  = -logf(-logf(u1));
             noised[e] = raw[e] + bias_e + noise_std * g;
         } else {
             noised[e] = raw[e] + bias_e;
         }
     }
 
-    // ---- Full softmax on raw logits → probs[] for load-balance loss --------
-    float mx = fmaxf(fmaxf(raw[0], raw[1]), fmaxf(raw[2], raw[3]));
-    float s  = 0.0f;
-    float p[4];
-    #pragma unroll
-    for (int e = 0; e < 4; ++e) { p[e] = expf(raw[e] - mx); s += p[e]; }
+    float s = 0.0f;
+    float p[E_MAX];
+    for (int e = 0; e < E; ++e) { p[e] = expf(raw[e] - mx); s += p[e]; }
     float inv_s = 1.0f / (s + 1e-8f);
-    #pragma unroll
-    for (int e = 0; e < 4; ++e) probs[base + e] = p[e] * inv_s;
+    for (int e = 0; e < E; ++e) probs[base + e] = p[e] * inv_s;
 
-    // ---- STE top-2: select on NOISED logits (hard, no softmax) ------------
     int i0 = 0;
-    #pragma unroll
-    for (int e = 1; e < 4; ++e) if (noised[e] > noised[i0]) i0 = e;
-
+    for (int e = 1; e < E; ++e) if (noised[e] > noised[i0]) i0 = e;
     int i1 = (i0 == 0) ? 1 : 0;
-    #pragma unroll
-    for (int e = 0; e < 4; ++e)
+    for (int e = 0; e < E; ++e)
         if (e != i0 && noised[e] > noised[i1]) i1 = e;
 
-    // ---- Masked softmax over selected 2 only → dispatch gate weights -------
-    // Forward: hard gate weights from softmax restricted to {i0, i1}.
-    // Backward (STE): gradient flows only through i0 and i1 paths — the
-    // selection mask itself carries no gradient (straight-through).
-    // Note: Gate weights use raw logits (without bias), strictly following DeepSeek-V3.
     float mx2  = fmaxf(raw[i0], raw[i1]);
     float e0   = expf(raw[i0] - mx2);
     float e1   = expf(raw[i1] - mx2);
@@ -102,20 +101,39 @@ __global__ void top2_gating_kernel(
     topk_gates[tok * 2 + 1] = e1 / gsum;
 
     if (expert_counts) {
-        atomicAdd(&expert_counts[i0], 1);
-        atomicAdd(&expert_counts[i1], 1);
+        __shared__ int s_counts[E_MAX];
+        if (threadIdx.x < E) s_counts[threadIdx.x] = 0;
+        __syncthreads();
+        atomicAdd(&s_counts[i0], 1);
+        atomicAdd(&s_counts[i1], 1);
+        __syncthreads();
+        if (threadIdx.x < E && s_counts[threadIdx.x] > 0) {
+            atomicAdd(&expert_counts[threadIdx.x], s_counts[threadIdx.x]);
+        }
     }
 }
 
-void launch_top2_gating(
+static inline void dispatch_top2_gating(
     const __nv_bfloat16* logits, float* probs,
-    int* topk_idx, float* topk_gates,
+    int* topk_idx, float* topk_gates, int* expert_counts,
     int NT, int E, float noise_std, const int* step, int noise_seed,
-    const float* expert_biases, cudaStream_t s
+    const float* expert_biases, cudaStream_t s,
+    int sched_mode, int decay_steps, int lr_step_offset
 ) {
-    (void)E;  // locked to 4
-    top2_gating_kernel<<<(NT + 255) / 256, 256, 0, s>>>(
-        logits, probs, topk_idx, topk_gates, nullptr, expert_biases, NT, noise_std, step, noise_seed);
+    int grid = (NT + 255) / 256;
+    if (E == 4) {
+        top2_gating_kernel_t<4><<<grid, 256, 0, s>>>(
+            logits, probs, topk_idx, topk_gates, expert_counts, expert_biases, NT, 4,
+            noise_std, step, noise_seed, sched_mode, decay_steps, lr_step_offset);
+    } else if (E == 8) {
+        top2_gating_kernel_t<8><<<grid, 256, 0, s>>>(
+            logits, probs, topk_idx, topk_gates, expert_counts, expert_biases, NT, 8,
+            noise_std, step, noise_seed, sched_mode, decay_steps, lr_step_offset);
+    } else {
+        top2_gating_kernel_t<16><<<grid, 256, 0, s>>>(
+            logits, probs, topk_idx, topk_gates, expert_counts, expert_biases, NT, E,
+            noise_std, step, noise_seed, sched_mode, decay_steps, lr_step_offset);
+    }
     CUDA_CHECK_LAST();
 }
 
@@ -123,36 +141,48 @@ void launch_top2_gating_count(
     const __nv_bfloat16* logits, float* probs,
     int* topk_idx, float* topk_gates, int* expert_counts,
     int NT, int E, float noise_std, const int* step, int noise_seed,
-    const float* expert_biases, cudaStream_t s
+    const float* expert_biases, cudaStream_t s,
+    int sched_mode, int decay_steps, int lr_step_offset
 ) {
-    (void)E;  // locked to 4
-    top2_gating_kernel<<<(NT + 255) / 256, 256, 0, s>>>(
-        logits, probs, topk_idx, topk_gates, expert_counts, expert_biases, NT, noise_std, step, noise_seed);
-    CUDA_CHECK_LAST();
+    dispatch_top2_gating(logits, probs, topk_idx, topk_gates, expert_counts, NT, E,
+                         noise_std, step, noise_seed, expert_biases, s,
+                         sched_mode, decay_steps, lr_step_offset);
 }
 
 // Dynamic router bias update (DeepSeek-V3 Auxiliary-Loss-Free load balancing)
-__global__ void update_expert_biases_kernel(
-    float*       __restrict__ expert_biases, // [E]
-    const int*   __restrict__ expert_counts, // [E]
-    int NT, int K, int E, float gamma
+__global__ void update_expert_biases_accum_kernel(
+    float*     __restrict__ expert_biases,
+    const int* __restrict__ counts_cache,
+    int layer_idx, int L, int accum_steps,
+    int NT, int K, int E, float gamma,
+    const int* __restrict__ step, int sched_mode, int decay_steps, int lr_step_offset
 ) {
+    if (sched_mode == 1 && decay_steps > 0 && step) {
+        int sched_t = (*step) - lr_step_offset;
+        int stable_end = (int)lrintf(0.80f * (float)decay_steps);
+        if (sched_t > stable_end) return; // freeze router biases during final 20% WSD cooldown
+    }
     int e = threadIdx.x;
     if (e >= E) return;
-    float total_routes = (float)(NT * K);
-    float f_e = (float)expert_counts[e] / (total_routes + 1e-8f);
+    long long sum_c = 0;
+    for (int u = 0; u < accum_steps; ++u)
+        sum_c += counts_cache[((size_t)u * L + layer_idx) * E + e];
+    float total_routes = (float)NT * (float)K * (float)accum_steps;
+    float f_e = (float)sum_c / (total_routes + 1e-8f);
     float target = 1.0f / (float)E;
-    // DeepSeek-V3 controller update: reduce bias if overloaded, increase if underloaded
     expert_biases[e] -= gamma * (f_e - target);
 }
 
-void launch_update_expert_biases(
-    float* expert_biases, const int* expert_counts,
-    int NT, int K, int E, float gamma, cudaStream_t s
+void launch_update_expert_biases_accum(
+    float* expert_biases, const int* expert_counts_cache, int layer_idx, int L,
+    int accum_steps, int NT, int K, int E, float gamma,
+    const int* step, int sched_mode, int decay_steps, int lr_step_offset,
+    cudaStream_t s
 ) {
-    if (!expert_biases || !expert_counts) return;
-    update_expert_biases_kernel<<<1, E, 0, s>>>(
-        expert_biases, expert_counts, NT, K, E, gamma);
+    if (!expert_biases || !expert_counts_cache) return;
+    update_expert_biases_accum_kernel<<<1, E, 0, s>>>(
+        expert_biases, expert_counts_cache, layer_idx, L, accum_steps,
+        NT, K, E, gamma, step, sched_mode, decay_steps, lr_step_offset);
     CUDA_CHECK_LAST();
 }
 
@@ -161,7 +191,7 @@ __global__ void expert_offsets_kernel(const int* counts, int* offsets, int E) {
     int total = 0;
     offsets[0] = 0;
     for (int e = 0; e < E; ++e) {
-        total += (counts[e] + 15) & ~15;
+        total += (counts[e] + 31) & ~31;
         offsets[e + 1] = total;
     }
 }
@@ -179,7 +209,7 @@ __global__ void zero_expert_tails_kernel(
 ) {
     int e = blockIdx.x;
     int cnt = counts[e];
-    int padded = (cnt + 15) & ~15;
+    int padded = (cnt + 31) & ~31;
     int r = cnt + blockIdx.y;
     if (r >= padded) return;
     uint4 zero = make_uint4(0, 0, 0, 0);
@@ -189,7 +219,8 @@ __global__ void zero_expert_tails_kernel(
 
 void launch_zero_expert_tails(__nv_bfloat16* buf, const int* counts, const int* offsets,
                               int E, int dim, cudaStream_t s) {
-    zero_expert_tails_kernel<<<dim3(E, 15), 256, 0, s>>>(buf, counts, offsets, dim);
+    int blk = (dim >= 8) ? min(dim / 8, 256) : 1;
+    zero_expert_tails_kernel<<<dim3(E, 31), blk, 0, s>>>(buf, counts, offsets, dim);
     CUDA_CHECK_LAST();
 }
 
@@ -309,6 +340,7 @@ __global__ void sparse_combine_fwd_kernel(
             v[j * 2 + 1] = xf.y;
         }
     }
+    #pragma unroll
     for (int k = 0; k < K; ++k) {
         int e = topk_idx[tok * K + k];
         int pos = route_pos[tok * K + k];
@@ -349,9 +381,11 @@ __global__ void sparse_combine_bwd_kernel(
     const float* __restrict__ gates, __nv_bfloat16* __restrict__ dy,
     float* __restrict__ dg, int NT, int K, int C
 ) {
+    constexpr int MAX_K = 8;
+    if (K > MAX_K) return;
     int tok = blockIdx.x;
-    __shared__ float sums[2][32];
-    float local[2] = {0.f, 0.f};
+    __shared__ float sums[MAX_K][32];
+    float local[MAX_K] = {};
     const int n8 = C >> 3;
     for (int v = threadIdx.x; v < n8; v += blockDim.x) {
         int col = v * 8;
@@ -361,7 +395,8 @@ __global__ void sparse_combine_bwd_kernel(
             __bfloat1622float2(dmb[0]), __bfloat1622float2(dmb[1]),
             __bfloat1622float2(dmb[2]), __bfloat1622float2(dmb[3])
         };
-        for (int k = 0; k < K; ++k) {
+        #pragma unroll
+    for (int k = 0; k < K; ++k) {
             int e = topk_idx[tok * K + k];
             int pos = route_pos[tok * K + k];
             size_t eo_off = ((size_t)offsets[e] + pos) * C + col;
@@ -379,13 +414,15 @@ __global__ void sparse_combine_bwd_kernel(
             *reinterpret_cast<uint4*>(dy + eo_off) = udy;
         }
     }
+    #pragma unroll
     for (int k = 0; k < K; ++k) {
         float v = warp_sum(local[k]);
         if ((threadIdx.x & 31) == 0) sums[k][threadIdx.x >> 5] = v;
     }
     __syncthreads();
     if (threadIdx.x < 32) {
-        for (int k = 0; k < K; ++k) {
+        #pragma unroll
+    for (int k = 0; k < K; ++k) {
             float v = threadIdx.x < (blockDim.x / 32) ? sums[k][threadIdx.x] : 0.f;
             v = warp_sum(v);
             if (threadIdx.x == 0) dg[tok * K + k] = v;
@@ -415,7 +452,8 @@ __global__ void sparse_input_grad_combine_kernel(
     for (int v = threadIdx.x; v < n8; v += blockDim.x) {
         int col = v * 8;
         float sum[8] = {};
-        for (int k = 0; k < K; ++k) {
+        #pragma unroll
+    for (int k = 0; k < K; ++k) {
             int flat = tok * K + k;
             int e = topk_idx[flat];
             int pos = route_pos[flat];
@@ -584,12 +622,8 @@ void launch_gelu_bwd(
     const __nv_bfloat16* x_pre, const __nv_bfloat16* grad_out,
     __nv_bfloat16* grad_x, int N, cudaStream_t s
 ) {
-    if (N >= 8 && ((((size_t)x_pre | (size_t)grad_out | (size_t)grad_x) & 15) == 0)) {
-        int N8 = N >> 3;
-        gelu_bwd_u4_kernel<<<(N8 + 255) / 256, 256, 0, s>>>(x_pre, grad_out, grad_x, N, N8);
-    } else {
-        gelu_bwd_kernel<<<(N + 255) / 256, 256, 0, s>>>(x_pre, grad_out, grad_x, N);
-    }
+    // Scalar kernel preserves SM120 SFU ILP per header comment
+    gelu_bwd_kernel<<<(N + 255) / 256, 256, 0, s>>>(x_pre, grad_out, grad_x, N);
     CUDA_CHECK_LAST();
 }
 
@@ -730,6 +764,7 @@ __global__ void scatter_combine_kernel(
 
     // Accumulate K=2 gate-weighted expert outputs
     #pragma unroll
+    #pragma unroll
     for (int k = 0; k < K; ++k) {
         float gate = topk_gates[tok * K + k];
         int   flat = tok * K + k;
@@ -773,9 +808,11 @@ __global__ void load_balance_kernel(
     float*       __restrict__ l_balance,
     float alpha_bal, int NT, int E, bool accumulate
 ) {
-    __shared__ float sf[4], sp[4];
-    float lf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float lp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    constexpr int MAX_E = 16;
+    if (E > MAX_E) return;
+    __shared__ float sf[MAX_E], sp[MAX_E];
+    float lf[MAX_E] = {};
+    float lp[MAX_E] = {};
     const float inv_nt = 1.0f / (float)NT;
     const float half_inv_nt = 0.5f * inv_nt;
 
@@ -785,15 +822,13 @@ __global__ void load_balance_kernel(
         lf[i0] += half_inv_nt;
         lf[i1] += half_inv_nt;
         int base = tok * E;
-        #pragma unroll
-        for (int e = 0; e < 4; ++e) lp[e] += probs[base + e] * inv_nt;
+        for (int e = 0; e < E; ++e) lp[e] += probs[base + e] * inv_nt;
     }
 
-    if (threadIdx.x < 4) { sf[threadIdx.x] = 0.0f; sp[threadIdx.x] = 0.0f; }
+    if (threadIdx.x < E) { sf[threadIdx.x] = 0.0f; sp[threadIdx.x] = 0.0f; }
     __syncthreads();
 
-    #pragma unroll
-    for (int e = 0; e < 4; ++e) {
+    for (int e = 0; e < E; ++e) {
         float vf = warp_sum(lf[e]);
         float vp = warp_sum(lp[e]);
         if ((threadIdx.x & 31) == 0) {
@@ -833,8 +868,10 @@ __global__ void load_balance_grad_kernel(
     const float* __restrict__ probs, const int* __restrict__ topk_idx,
     __nv_bfloat16* __restrict__ dlogits, float alpha_bal, int NT, int E
 ) {
-    __shared__ float fractions[4];
-    float lf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    constexpr int MAX_E = 16;
+    if (E > MAX_E) return;
+    __shared__ float fractions[MAX_E];
+    float lf[MAX_E] = {};
     const float half_inv_nt = 0.5f / (float)NT;
     if (threadIdx.x < E) fractions[threadIdx.x] = 0.0f;
     __syncthreads();
@@ -842,10 +879,9 @@ __global__ void load_balance_grad_kernel(
         lf[topk_idx[tok * 2]] += half_inv_nt;
         lf[topk_idx[tok * 2 + 1]] += half_inv_nt;
     }
-    #pragma unroll
-    for (int e = 0; e < 4; ++e) {
+    for (int e = 0; e < E; ++e) {
         float vf = warp_sum(lf[e]);
-        if ((threadIdx.x & 31) == 0 && e < E) atomicAdd(&fractions[e], vf);
+        if ((threadIdx.x & 31) == 0) atomicAdd(&fractions[e], vf);
     }
     __syncthreads();
     const float scale = alpha_bal * (float)E / (float)NT;

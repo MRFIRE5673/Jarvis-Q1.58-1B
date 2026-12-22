@@ -23,7 +23,8 @@ void launch_prepare_optimizer_step(
     const float* d_grad_norm_sq,
     float beta1, float beta2, float grad_clip, float base_lr,
     int warmup_steps, int decay_steps, float min_lr_ratio, int lr_step_offset,
-    cudaStream_t s
+    cudaStream_t s,
+    int sched_mode = 0
 );
 
 // ---------------------------------------------------------------------------
@@ -46,6 +47,24 @@ void launch_adamw_fused(
     int N, cudaStream_t s,
     float*         abs_mean_out = nullptr
 );
+
+// Small FP32-grad AdamW update (for RMSNorm, gamma_raw, lsf_vscale; wd typically 0.0)
+void launch_adamw_fp32_small(
+    float*         p_fp32,
+    __nv_bfloat16* p_bf16,
+    float*         m,
+    float*         v,
+    const float*   grad_fp32,
+    float beta1, float beta2,
+    float eps, float weight_decay,
+    const float*   d_bc1,
+    const float*   d_bc2,
+    const float*   d_clip_coef,
+    const float*   d_lr,
+    int N, cudaStream_t s
+);
+
+void launch_grad_norm_sq_f32(const float* g, float* out, int N, cudaStream_t s);
 
 // ---------------------------------------------------------------------------
 // Descriptor for grouped launch (legacy, not used in capture path)

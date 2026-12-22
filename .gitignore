@@ -7,12 +7,14 @@
 *.ckpt
 *.ckpt.tmp
 *.ckpt.meta.json*
+*.jt2b
 *.safetensors
 *.jarvis-tbin
 checkpoint*
 ckpt_*
 checkpoints/
 **/checkpoints/
+ab_runs/
 
 # ==========================================
 # Training Data & Cache
@@ -24,6 +26,8 @@ fresh_holdout.txt
 *.txt.gz
 *.jsonl
 *.log
+*.npy
+*.meta
 runs/
 wandb/
 scratch/
@@ -39,6 +43,7 @@ __pycache__/
 *$py.class
 *.so
 *.pyd
+*.dll
 *.obj
 .Python
 build/

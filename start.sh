@@ -7,10 +7,13 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
+export JARVIS_BATCH_SIZE="${JARVIS_BATCH_SIZE:-16}"
+export JARVIS_SEQ_LEN="${JARVIS_SEQ_LEN:-512}"
+export JARVIS_EXPERTS="${JARVIS_EXPERTS:-4}"
 export JARVIS_ACCUM_STEPS="${JARVIS_ACCUM_STEPS:-2}"
-export JARVIS_LR="${JARVIS_LR:-2e-5}"
-export JARVIS_ROUTER_NOISE="${JARVIS_ROUTER_NOISE:-0.1}"
+export JARVIS_LR="${JARVIS_LR:-6e-4}"
 export JARVIS_TRAIN_TOKENS="${JARVIS_TRAIN_TOKENS:-400000000}"
+export JARVIS_FREEZE_BACKBONE="${JARVIS_FREEZE_BACKBONE:-0}"
 export JARVIS_DEVICE="${JARVIS_DEVICE:-auto}"
 export JARVIS_THERMAL_GUARD="${JARVIS_THERMAL_GUARD:-1}"
 
@@ -89,7 +92,6 @@ run_sft() {
     export JARVIS_TRAIN_MASK="data/assistant_sft_tokens_mask.npy"
     export JARVIS_TRAIN_TOKENS="20000000"
     export JARVIS_LR="1.5e-4"
-    export JARVIS_MOE_SPARSE="${JARVIS_MOE_SPARSE:-1}"
     ensure_sft_data
     echo "Baseline held-out loss before SFT:"
     $PYTHON_BIN jarvis_engine/evaluate_jarvis.py --skip-train-eval --skip-gen --eval-file "data/assistant_sft_tokens_holdout.txt" --num-windows 128 --seq-len 256 --device "$JARVIS_DEVICE" || true
@@ -131,14 +133,10 @@ menu() {
     echo "                      JARVIS Q1.58 606M                          "
     echo "================================================================="
     show_model_status
-    echo "MoE Router: Gumbel-STE Top-2 (sigma=$JARVIS_ROUTER_NOISE)"
+    echo "Architecture: NVFP4+FP8_LM+ReLU2 | S2(int8_blk256+int16_sr+bf16) | Top-2 MoE (E=$JARVIS_EXPERTS)"
+    echo "Optimizer: WSD AdamW (lr=$JARVIS_LR, beta2=0.95, wd=0.1, warmup=3%, freeze_backbone=$JARVIS_FREEZE_BACKBONE)"
+    echo "Batch: B=$JARVIS_BATCH_SIZE, T=$JARVIS_SEQ_LEN, accum=$JARVIS_ACCUM_STEPS | Budget: $JARVIS_TRAIN_TOKENS tokens"
     echo "Thermal guard: ON (GPU throttle 75C, abort 80C)"
-    echo "Training microbatch: B=8, T=512, accumulation=$JARVIS_ACCUM_STEPS"
-    echo "Training token budget: $JARVIS_TRAIN_TOKENS"
-    echo "Base learning rate: $JARVIS_LR"
-    if [ "$JARVIS_PAPER_FIDELITY" = "1" ]; then
-        echo "Literal paper ternary ablation: ON (fresh run required)"
-    fi
     echo ""
     echo "  1  Chat / Agent"
     echo "  2  One-shot prompt"

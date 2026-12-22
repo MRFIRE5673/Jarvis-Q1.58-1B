@@ -4,9 +4,9 @@ An experimental Windows/CUDA language-model project with a native training engin
 
 ## Current state
 
-This is a research implementation. The 400M-token core v4 foundation checkpoint (`data/jarvis_cuda.ckpt`, step 48,828) exists and has been validated for training correctness, but currently produces incoherent or empty output on conversational prompts. **The next quality step is instruction tuning (SFT)** via `start.bat > 5 > I`. The SFT dataset is already prepared (`data/assistant_sft_tokens.npy`, 15M code + 5M OASST1 conversation, ~11.5M response targets).
+This is a research implementation. `data/jarvis_cuda.ckpt` is at step `50,629` (core v4, `lr_step_offset=48,828`, mid-SFT `data_step=1,501 / 2,441`, `masked_targets=true`, `sparse_moe=false`). The SFT dataset is prepared (`data/assistant_sft_tokens.npy`, 15M code + 5M OASST1 conversation, ~11.5M response targets).
 
-The main architecture settings are 24 blocks, width 1,024, 16 attention heads, a 50,257-token GPT-2 vocabulary, and four experts with top-2 routing. The design includes chunked associative linear attention with RoPE and liquid state fusion. The CUDA engine uses BF16 activations with FP32 master weights and optimizer state. FP8 weight caches are used for supported GEMMs; this does not mean the checkpoint is stored in FP8. On SM120, grouped expert GEMM is disabled and sparse FP8 fallback is used. Dynamic expert batches (sparse mode default) disable CUDA Graph capture.
+The main architecture settings are 24 blocks, width 1,024, 16 attention heads, a 50,257-token GPT-2 vocabulary, and four experts with top-2 routing. The design includes chunked associative linear attention with RoPE, `ReLU²` expert FFNs, aux-free dynamic router biases, and liquid state fusion. The CUDA engine targets `sm_120a` and defaults (via `start.bat`) to **cuBLASLt NVFP4 (`E2M1` + `VEC16_UE4M3`) fwd+bwd** (`JARVIS_NVFP4=1 JARVIS_NVFP4_BWD=1`) with a unified `560 MB` `W+W^T` cache (`0 MB` FP8 pool), BF16 activations, and FP32 master weights/optimizer state. Override with `JARVIS_FP8=1` (FP8 `E4M3`/`E5M2`, `480 MB` cache) or `JARVIS_NVFP4=0` (BF16). On SM120, grouped expert GEMM is disabled and sparse MoE pads expert rows to multiples of 32 (`rows_pad = (count + 31) & ~31`) to avoid BF16 fallback; dynamic expert batches disable CUDA Graph capture.
 
 ## Start the console
 
@@ -16,12 +16,15 @@ On Windows, run `start.bat` from the repository directory:
 1  Chat / Agent
 2  One-shot prompt
 3  Evaluate + benchmark
-4  Rebuild CUDA engine
-5  Train / resume
+4  Rebuild CUDA engine (SM120)
+5  Pre-train Fresh (300M Corpus, 400M Budget)
+6  Pre-train Quick Sanity (20M Tokens)
+7  Resume Training
+8  Instruction Fine-Tuning (SFT)
 0  Exit
 ```
 
-Option 5 asks whether to pretrain (P) or instruction-tune (I). Instruction tuning evaluates the held-out loss before and after, backs up the foundation checkpoint, and runs the SFT pass. For a fresh pretrain run, choose P → F (fresh). The old checkpoint predates core v4; use fresh for a clean run.
+Option 8 evaluates held-out loss before and after, backs up the foundation checkpoint, and runs SFT. Option 5 starts a fresh pretrain run.
 
 ## Training configuration (current defaults)
 
@@ -33,9 +36,10 @@ Option 5 asks whether to pretrain (P) or instruction-tune (I). Instruction tunin
 | Tokens per optimizer step | 8,192 |
 | Default LR | 2e-5 |
 | Router noise σ | 0.1 |
+| Precision default | `JARVIS_NVFP4=1`, `JARVIS_NVFP4_BWD=1` (`560 MB` unified W-cache) |
 | Default token budget | 400M (≈48,828 updates) |
-| Measured throughput | 13,800–18,000 tok/s (RTX 5070, sparse mode; benchmarked: 13,869 tok/s) |
-| Estimated wall time | ~6–8 hours |
+| Measured throughput | **31,110 tok/s** (peak `31,363`, 25M A/B, RTX 5070 SM120a, sparse MoE; BF16 `v1_current`: `17,367 tok/s`) |
+| Estimated wall time | ~3.6 hours for 400M tokens |
 
 Set environment variables before calling `start.bat` to override:
 
@@ -66,7 +70,7 @@ python jarvis_engine\train_cuda.py fresh
 python jarvis_engine\evaluate_jarvis.py --interactive
 ```
 
-Local build environment: Windows, Python 3.14, PyTorch 2.11+cu128, CUDA Toolkit 13.3, MSVC 2022 14.44, RTX 5070 SM120. The console rebuild sets `JARVIS_ALLOW_CUDA_MISMATCH=1`.
+Local build environment: Windows, Python 3.14, PyTorch 2.11+cu128, CUDA Toolkit 13.3, VS 2022 BuildTools MSVC `14.44`, RTX 5070 `sm_120a`. `start.bat` option 4 initializes `vcvars64.bat -vcvars_ver=14.44`, sets `DISTUTILS_USE_SDK=1` and `JARVIS_ALLOW_CUDA_MISMATCH=1` (VS 2026 / MSVC `14.52` crashes `cudafe++`).
 
 For a prompt or holdout evaluation:
 
@@ -82,9 +86,9 @@ The evaluator uses `max_seq_len=256`; training uses T=512. Evaluate with consist
 ```text
 jarvis_engine/              Native trainer, PyTorch model, data prep, evaluation, agent
 jarvis_engine/cuda_engine/  Native C++/CUDA engine and build script
-associative_attention_cuda/ PyTorch associative-attention CUDA extension
-sparse_model_cuda/          PyTorch sparse-MoE CUDA extension
-liquid_fusion_cuda/         Liquid-state CUDA prototype
+legacy_extensions/associative_attention_cuda/  Archived PyTorch associative-attention CUDA extension
+legacy_extensions/sparse_model_cuda/           Archived PyTorch sparse-MoE CUDA extension
+legacy_extensions/liquid_fusion_cuda/          Archived liquid-state CUDA prototype
 experiments/                Architecture, optimizer, ternary, and data experiments
 research/                   Paper notes and architectural decision records
 benchmarks/                 Benchmark scripts (results are hardware/build-specific)
@@ -98,14 +102,14 @@ start.bat                   Windows menu and training launcher
 
 - The native trainer and PyTorch model have separate tok_emb and lm_head; checkpoint loading copies the native embedding into both. Parameter count differs slightly between the two implementations.
 - Sparse top-2 routing uses dynamic expert batches and disables CUDA Graphs. The SM120 grouped expert GEMM path is unavailable in the local build.
-- FP8 caches are a forward-pass optimization, not proof of FP8 or ternary optimizer updates.
+- NVFP4/FP8 caches accelerate GEMMs only; master weights, optimizer moments, and checkpoints stay FP32.
 - A low training loss does not guarantee useful language generation. Inspect generated samples after training and after SFT.
 - No top-level LICENSE file is present. Verify repository licensing before publishing.
 
 ## Correctness checks
 
 ```bat
-python tests/test_correctness_gate.py
+python tests/test_aux_free_and_relu2.py
 ```
 
-Run after any change to model math or CUDA kernels.
+Verified with `JARVIS_NVFP4=1 JARVIS_NVFP4_BWD=1` (`4.4562 -> 4.2450 -> 4.1551`, `26,469 tok/s` at `B=4, T=512, accum=4`) and `JARVIS_FP8=1 JARVIS_FP8_BWD=1` (`4.1491`, `26,333 tok/s`). Note: `tests/test_correctness_gate.py` is not present in the repo.

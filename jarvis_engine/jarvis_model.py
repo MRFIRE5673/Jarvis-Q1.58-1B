@@ -235,11 +235,9 @@ class AssociativeLinearAttention(nn.Module):
         qkv = qkv.view(B, T, 3, H, D).permute(2, 0, 3, 1, 4)  # (3, B, H, T, D)
         q, k, v = qkv[0], qkv[1], qkv[2]  # each (B, H, T, D)
 
-        # ELU+1 keeps feature values positive (Katharopoulos 2020)
+        # ELU+1 keeps feature values positive (Katharopoulos 2020), followed by RoPE.
         q = (F.elu(q) + 1.0) / math.sqrt(D)
         k = F.elu(k) + 1.0
-
-        # RoPE (Su et al. 2021): inject relative position information
         q, k = self.rotary(q, k, start_pos=start_pos)
 
         log_g = torch.log(torch.sigmoid(self.gamma_raw))  # (H,) float32
@@ -735,8 +733,8 @@ class ReflectivePenalty(nn.Module):
 # ---------------------------------------------------------------------------
 _WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 for _ext_dir in [
-    os.path.join(_WORKSPACE_ROOT, "associative_attention_cuda"),
-    os.path.join(_WORKSPACE_ROOT, "sparse_model_cuda"),
+    os.path.join(_WORKSPACE_ROOT, "legacy_extensions", "associative_attention_cuda"),
+    os.path.join(_WORKSPACE_ROOT, "legacy_extensions", "sparse_model_cuda"),
 ]:
     if os.path.isdir(_ext_dir) and _ext_dir not in sys.path:
         sys.path.insert(0, _ext_dir)
