@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Jarvis-Q1.58-606M Universal Launcher (Linux / macOS / WSL)
+# Jarvis-Q1.58-1B Universal Launcher (Linux / macOS / WSL)
 # ==============================================================================
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-export JARVIS_BATCH_SIZE="${JARVIS_BATCH_SIZE:-16}"
+export JARVIS_N_LAYERS="${JARVIS_N_LAYERS:-28}"
+export JARVIS_D_MODEL="${JARVIS_D_MODEL:-1280}"
+export JARVIS_N_HEADS="${JARVIS_N_HEADS:-20}"
+export JARVIS_EXPERT_HIDDEN="${JARVIS_EXPERT_HIDDEN:-2560}"
+export JARVIS_BATCH_SIZE="${JARVIS_BATCH_SIZE:-8}"
 export JARVIS_SEQ_LEN="${JARVIS_SEQ_LEN:-512}"
 export JARVIS_EXPERTS="${JARVIS_EXPERTS:-4}"
-export JARVIS_ACCUM_STEPS="${JARVIS_ACCUM_STEPS:-2}"
-export JARVIS_LR="${JARVIS_LR:-6e-4}"
+export JARVIS_ACCUM_STEPS="${JARVIS_ACCUM_STEPS:-4}"
+export JARVIS_LR="${JARVIS_LR:-3.5e-4}"
 export JARVIS_TRAIN_TOKENS="${JARVIS_TRAIN_TOKENS:-400000000}"
 export JARVIS_FREEZE_BACKBONE="${JARVIS_FREEZE_BACKBONE:-0}"
 export JARVIS_DEVICE="${JARVIS_DEVICE:-auto}"
 export JARVIS_THERMAL_GUARD="${JARVIS_THERMAL_GUARD:-1}"
+export JARVIS_DEFAULT_JT2B="${JARVIS_DEFAULT_JT2B:-data/jarvis_1b_e4_1760m_sft_v4.jt2b}"
 
 PYTHON_BIN="python3"
 if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
@@ -23,7 +28,11 @@ if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
 fi
 
 show_model_status() {
-    if [ -f "data/jarvis_cuda.ckpt" ]; then
+    if [ -f "$JARVIS_DEFAULT_JT2B" ]; then
+        echo "Default inference model: found ($JARVIS_DEFAULT_JT2B)"
+    elif [ -f "data/jarvis_1b_e4_1760m.ckpt" ]; then
+        echo "Model checkpoint: found (data/jarvis_1b_e4_1760m.ckpt)"
+    elif [ -f "data/jarvis_cuda.ckpt" ]; then
         echo "Model checkpoint: found (data/jarvis_cuda.ckpt)"
     else
         echo "Model checkpoint: MISSING (run option 5 to train fresh)"
@@ -31,7 +40,7 @@ show_model_status() {
 }
 
 require_checkpoint() {
-    if [ -f "data/jarvis_cuda.ckpt" ]; then
+    if [ -f "$JARVIS_DEFAULT_JT2B" ] || [ -f "data/jarvis_1b_e4_1760m.ckpt" ] || [ -f "data/jarvis_cuda.ckpt" ]; then
         return 0
     fi
     echo "No trained checkpoint found. Choose option 5 to train first."
@@ -130,10 +139,10 @@ esac
 menu() {
     clear 2>/dev/null || true
     echo "================================================================="
-    echo "                      JARVIS Q1.58 606M                          "
+    echo "                       JARVIS Q1.58 1B                           "
     echo "================================================================="
     show_model_status
-    echo "Architecture: NVFP4+FP8_LM+ReLU2 | S2(int8_blk256+int16_sr+bf16) | Top-2 MoE (E=$JARVIS_EXPERTS)"
+    echo "Architecture: L=$JARVIS_N_LAYERS C=$JARVIS_D_MODEL H=$JARVIS_N_HEADS hi=$JARVIS_EXPERT_HIDDEN E=$JARVIS_EXPERTS Top-2 MoE | NVFP4+FP8_LM+ReLU2 | S2"
     echo "Optimizer: WSD AdamW (lr=$JARVIS_LR, beta2=0.95, wd=0.1, warmup=3%, freeze_backbone=$JARVIS_FREEZE_BACKBONE)"
     echo "Batch: B=$JARVIS_BATCH_SIZE, T=$JARVIS_SEQ_LEN, accum=$JARVIS_ACCUM_STEPS | Budget: $JARVIS_TRAIN_TOKENS tokens"
     echo "Thermal guard: ON (GPU throttle 75C, abort 80C)"

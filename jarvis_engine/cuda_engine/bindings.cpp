@@ -491,11 +491,17 @@ PYBIND11_MODULE(native_cuda_engine, m) {
     m.def("destroy_decode",         &destroy_decode_engine,     "Free JT2B/decode buffers");
     m.def("init_decode",            &init_decode_engine,        "Initialize decode buffers and state");
     m.def("reset_decode_state",     &reset_decode_state,        "Reset decode recurrent states");
+    m.def("set_logit_bitmask", [](py::bytes b) {
+        std::string s = b;
+        set_logit_bitmask(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    }, "Set optional 50,304-bit (6,288-byte) token logit bitmask", py::arg("mask"));
+    m.def("clear_logit_bitmask",    &clear_logit_bitmask,       "Clear custom token logit bitmask");
+    m.def("set_codeact_fsm",        &set_codeact_fsm,           "Enable/disable CodeAct tag FSM logit masking", py::arg("enabled"));
     m.def("decode_step",            &decode_step_native,        "Run single token decode step",
           py::arg("input_tok"), py::arg("pos"),
           py::arg("temperature") = 0.7f, py::arg("top_p") = 0.9f, py::arg("top_k") = 50,
           py::arg("rep_penalty") = 1.15f, py::arg("update_recent") = true);
-    m.def("generate", [](const std::vector<int>& prompt, int max_new_tokens, float temperature, float top_p, int top_k, py::object callback, float rep_penalty) {
+    m.def("generate", [](const std::vector<int>& prompt, int max_new_tokens, float temperature, float top_p, int top_k, py::object callback, float rep_penalty, const std::vector<std::vector<int>>& stop_token_seqs) {
         std::function<void(int)> cb = nullptr;
         if (!callback.is_none()) {
             cb = [callback](int tok) {
@@ -504,10 +510,11 @@ PYBIND11_MODULE(native_cuda_engine, m) {
             };
         }
         py::gil_scoped_release release;
-        return generate_native(prompt, max_new_tokens, temperature, top_p, top_k, cb, rep_penalty);
+        return generate_native(prompt, max_new_tokens, temperature, top_p, top_k, cb, rep_penalty, stop_token_seqs);
     }, "Native C++ autoregressive generator",
        py::arg("prompt"), py::arg("max_new_tokens") = 128,
        py::arg("temperature") = 0.7f, py::arg("top_p") = 0.9f, py::arg("top_k") = 50,
        py::arg("callback") = py::none(),
-       py::arg("rep_penalty") = 1.15f);
+       py::arg("rep_penalty") = 1.15f,
+       py::arg("stop_token_seqs") = std::vector<std::vector<int>>{});
 }

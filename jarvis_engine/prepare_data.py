@@ -107,7 +107,9 @@ def arguments():
     parser.add_argument("--english-tokens", type=int)
     parser.add_argument("--code-tokens", type=int)
     parser.add_argument("--skip-english-tokens", type=int, default=0,
-                        help="skip first N English tokens (e.g. 100000000 to avoid reusing 100M run data)")
+                        help="skip first N English tokens (e.g. 580000000 to avoid reusing prior run data)")
+    parser.add_argument("--skip-code-tokens", type=int, default=0,
+                        help="skip first N licensed code tokens (e.g. 200000000 to avoid reusing prior run data)")
     parser.add_argument("--output", default=os.path.join("data", "train_tokens.npy"))
     args = parser.parse_args()
     if args.english_tokens is None and args.code_tokens is None:
@@ -117,8 +119,8 @@ def arguments():
         parser.error("use either [tokens] or both --english-tokens and --code-tokens")
     if args.english_tokens < 0 or args.code_tokens < 0 or args.english_tokens + args.code_tokens <= 0:
         parser.error("token counts must be non-negative and their sum must be positive")
-    if args.skip_english_tokens < 0:
-        parser.error("--skip-english-tokens must be non-negative")
+    if args.skip_english_tokens < 0 or args.skip_code_tokens < 0:
+        parser.error("--skip-english-tokens and --skip-code-tokens must be non-negative")
     return args
 
 
@@ -142,11 +144,14 @@ def main():
             if args.skip_english_tokens:
                 print(f"Skipping first {args.skip_english_tokens:,} FineWeb-Edu tokens...", flush=True)
                 rem = args.skip_english_tokens
+                skipped = 0
                 while rem > 0:
                     take = min(rem, 1_000_000)
                     english.read(take)
                     rem -= take
-                print(f"Skipped {args.skip_english_tokens:,} FineWeb-Edu tokens.", flush=True)
+                    skipped += take
+                    if skipped % 50_000_000 == 0 or rem == 0:
+                        print(f"  FineWeb-Edu skipped: {skipped:,}/{args.skip_english_tokens:,} tokens", flush=True)
         if code_n:
             # Rows use the `content` field. Reading `code` silently skipped every row.
             repo = "codeparrot/github-code"
@@ -154,6 +159,17 @@ def main():
             paths = [path for path in paths if "/train-" in path]
             rows = iter_parquet_rows(repo, paths, "GitHub Code", ["content", "license"])
             code = TokenStream(token_chunks(rows, "content", "GitHub Code", filter_code=True), "licensed GitHub Code")
+            if args.skip_code_tokens:
+                print(f"Skipping first {args.skip_code_tokens:,} licensed GitHub Code tokens...", flush=True)
+                rem = args.skip_code_tokens
+                skipped = 0
+                while rem > 0:
+                    take = min(rem, 1_000_000)
+                    code.read(take)
+                    rem -= take
+                    skipped += take
+                    if skipped % 25_000_000 == 0 or rem == 0:
+                        print(f"  GitHub Code skipped: {skipped:,}/{args.skip_code_tokens:,} tokens", flush=True)
 
         mapped = np.lib.format.open_memmap(temp, mode="w+", dtype=np.uint16, shape=(total,))
         pos = 0
@@ -183,6 +199,7 @@ def main():
             f.write(
                 f"mode={mode}\ntokens={total}\nenglish_tokens={english_n}\ncode_tokens={code_n}\n"
                 f"skip_english_tokens={args.skip_english_tokens}\n"
+                f"skip_code_tokens={args.skip_code_tokens}\n"
                 f"english_source=HuggingFaceFW/fineweb-edu:sample-10BT\n"
                 f"code_source=codeparrot/github-code:Parquet\n"
                 f"code_licenses={LICENSE_LABEL if code_n else 'none'}\n"
